@@ -234,6 +234,8 @@ zfs_written_since()
 # shellcheck disable=SC2329
 zfs_mounted()
 {
+    # `zfs get mounted` on a volume answers "-": a zvol is never mounted.
+    zfs_is_volume "$1" && return 1
     [ "${W_MOUNTED}" = "yes" ]
 }
 
@@ -247,8 +249,33 @@ zfs_unmount()
 # shellcheck disable=SC2329
 zfs_mount()
 {
+    # zfs(8) on a volume: "cannot mount '<ds>': operation not applicable to
+    # datasets of this type", exit 1. The stand-in says the same, so that a
+    # loop which forgets to skip the guest's disk fails here as it would there.
+    if zfs_is_volume "$1"; then
+        printf 'mount-refused %s\n' "$1" >> "${WORLD_DIR}/mounts.log"
+        printf "cannot mount '%s': operation not applicable to datasets of this type\n" "$1" >&2
+        return 1
+    fi
     printf 'mount %s\n' "$1" >> "${WORLD_DIR}/mounts.log"
     W_MOUNTED=yes
+}
+
+# The world's volumes, by name: "<ds>" per line. Empty in every scenario that
+# does not say otherwise, which is the jail arc01 the rest of this file drives.
+W_VOLUMES=""
+
+# shellcheck disable=SC2329
+zfs_is_volume()
+{
+    case "
+${W_VOLUMES}
+" in
+        *"
+$1
+"*) return 0 ;;
+    esac
+    return 1
 }
 
 # shellcheck disable=SC2329
@@ -297,6 +324,13 @@ zfs_mount_ro()
 # shellcheck disable=SC2329
 zfs_inherit()
 {
+    # zfs(8): "cannot inherit mountpoint for '<vol>': property doesn't apply to
+    # datasets of this type", exit 1.
+    if [ "$1" = "mountpoint" ] && zfs_is_volume "$2"; then
+        printf 'inherit-refused %s %s\n' "$1" "$2" >> "${WORLD_DIR}/mounts.log"
+        printf "cannot inherit %s for '%s': property doesn't apply to datasets of this type\n" "$1" "$2" >&2
+        return 1
+    fi
     printf 'inherit %s %s\n' "$1" "$2" >> "${WORLD_DIR}/mounts.log"
 }
 
@@ -382,7 +416,7 @@ failback()
     FB_RC=$?
 }
 
-t_plan 54
+t_plan 62
 
 # ---------------------------------------------------------------------------
 # THE REFUSAL
@@ -635,5 +669,53 @@ GONE_RC=$?
 t_is "${GONE_RC}" "1" "failback refuses a guest this node does not know"
 t_like "$( cat "${GONE_OUT}" )" 'failback returns a guest to a home that still knows it' \
     "and says why that is a different operation"
+
+# ---------------------------------------------------------------------------
+# A guest with a zvol disk: the volume is received, never mounted
+# ---------------------------------------------------------------------------
+#
+# A bhyve guest's disk is a volume under its dataset. Found on a live cluster:
+# the reverse stream landed, and then the remount loop ran `zfs mount` over the
+# disk and reported the failback FAILED with the data already home, and the
+# interim's unregister did the same with `zfs inherit mountpoint`. The world
+# here has one volume, and the stand-ins refuse it the way zfs(8) does.
+
+VOL_DS="${ORIGIN_DS}/dsk1.vhd"
+
+world 0 bravo
+W_VOLUMES="${VOL_DS}"
+printf 'adapter_guest_datasets arc01\tok\t%s\\n%s\n' "${ORIGIN_DS}" "${VOL_DS}" >> "${SEANCE_MOCK_SCRIPT}"
+# The interim replicated the volume with the rest of the guest, so it carries
+# the same lineage as the root dataset.
+{
+    printf '%s/dsk1.vhd@seance-alpha-%s\n' "${INTERIM_DS}" "${T2}"
+    printf '%s/dsk1.vhd@%s\n' "${INTERIM_DS}" "${FINAL}"
+} >> "${WORLD_DIR}/interim-snaps"
+failback 1
+t_is "${FB_RC}" "0" "a failback of a guest with a zvol disk completes"
+t_like "$( cat "${FB_OUT}" )" '^failback: arc01 is home on alpha and running' \
+    "and reports the guest home and running"
+t_like "$( cat "${WORLD_DIR}/mounts.log" )" "^mount ${ORIGIN_DS}\$" \
+    "the root dataset is mounted again after the receive"
+t_unlike "$( cat "${WORLD_DIR}/mounts.log" )" "mount.* ${VOL_DS}\$" \
+    "and no mount is attempted on the volume"
+
+# The interim's half, run here as the interim would run it: unregister the
+# guest and put its datasets back to mountpoint=none -- the volume has none.
+world 0 bravo
+W_VOLUMES="${VOL_DS}"
+printf 'adapter_guest_datasets arc01\tok\t%s\\n%s\n' "${ORIGIN_DS}" "${VOL_DS}" >> "${SEANCE_MOCK_SCRIPT}"
+printf 'adapter_guest_unregister arc01\tok\n' >> "${SEANCE_MOCK_SCRIPT}"
+ASSIST_OUT="${WORLD_DIR}/assist.out"
+failback_assist arc01 unregister > "${ASSIST_OUT}" 2>&1
+ASSIST_RC=$?
+t_is "${ASSIST_RC}" "0" "failback-assist unregister completes with a zvol under the guest"
+t_like "$( cat "${ASSIST_OUT}" )" "^assist	volume	${VOL_DS}\$" \
+    "and names the volume it left alone"
+t_like "$( cat "${WORLD_DIR}/mounts.log" )" "^inherit mountpoint ${ORIGIN_DS}\$" \
+    "the root dataset goes back to mountpoint=none"
+t_unlike "$( cat "${WORLD_DIR}/mounts.log" )" "inherit.* ${VOL_DS}\$" \
+    "and no inherit is attempted on the volume"
+W_VOLUMES=""
 
 t_done

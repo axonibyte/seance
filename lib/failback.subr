@@ -164,6 +164,13 @@ failback_assist()
             LC_ALL=C sort -r < "${_tmp}/ds" > "${_tmp}/ds.deepest"
             while IFS= read -r _ds || [ -n "${_ds}" ]; do
                 [ -n "${_ds}" ] || continue
+                # A zvol has nothing to unmount and no mountpoint to inherit
+                # (lib/zfs.subr zfs_is_volume); the receive already put it
+                # back, and asking zfs would fail a finished unregister.
+                if zfs_is_volume "${_ds}"; then
+                    printf 'assist\tvolume\t%s\n' "${_ds}"
+                    continue
+                fi
                 if zfs_mounted "${_ds}"; then
                     zfs_unmount "${_ds}" || _rc=1
                 fi
@@ -723,6 +730,10 @@ failback_run()
     # seance mounts by accident, and the guest cannot start over an unmounted
     # dataset.
     for _ds in ${_dslist}; do
+        # A zvol (a bhyve guest's disk) is reached through /dev/zvol and has
+        # no mountpoint; `zfs mount` on it fails (lib/zfs.subr zfs_is_volume)
+        # and would turn a finished receive into a FAIL.
+        zfs_is_volume "${_ds}" && continue
         zfs_mounted "${_ds}" && continue
         if ! zfs_mount "${_ds}"; then
             printf 'failback: FAIL (%s came home but could not be mounted)\n' "${_ds}"

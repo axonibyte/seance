@@ -77,6 +77,19 @@ zfs_volumes_r()
     zfs list -H -o name -t volume -r "${1:?}"
 }
 
+# zfs_is_volume <dataset>  -- true when <dataset> is a zvol.
+#
+# A volume has no mountpoint: `zfs mount` on it fails with "operation not
+# applicable to datasets of this type" and `zfs inherit mountpoint` with
+# "property doesn't apply to datasets of this type". Every loop that mounts,
+# unmounts or resets the mountpoint of a guest's datasets has to skip its
+# volumes, or a bhyve guest's disk turns a finished step into a FAIL. The
+# guest reaches a volume through /dev/zvol, so there is nothing to mount.
+zfs_is_volume()
+{
+    [ "$( zfs get -H -o value type "${1:?}" 2>/dev/null )" = "volume" ]
+}
+
 # zfs_filesystems_r <dataset>  -- every filesystem at or under <dataset>.
 zfs_filesystems_r()
 {
