@@ -930,6 +930,10 @@ exit 0"
 #              that a first tick repairs nothing, which is what keeps
 #              -x mountpoint load-bearing rather than merely present.
 #
+# Filesystems only: a zvol (a bhyve guest's disk) has neither mountpoint nor
+# canmount, and asking it for one fails the whole tick -- seen live as a replica
+# going stale for hours with "incremental send ... failed" in syslog.
+#
 # Prints one line per action, and nothing when the law already held.
 repl_remote_enforce_law()
 {
@@ -944,7 +948,7 @@ repl_remote_enforce_law()
 
     _cmd="root='${_root}'
 guest='${_guest}'
-zfs list -H -o name -t filesystem,volume -r \"\$root\" 2>/dev/null | while read -r d; do
+zfs list -H -o name -t filesystem -r \"\$root\" 2>/dev/null | while read -r d; do
     src=\$( zfs get -H -o source mountpoint \"\$d\" )
     if [ \"\$src\" = 'local' ] || [ \"\$src\" = 'received' ]; then
         zfs inherit mountpoint \"\$d\" || exit 1
