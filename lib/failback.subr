@@ -505,9 +505,42 @@ failback_pull()
 #
 # rc 0 the guest is home and running, 1 the failback stopped, 2 a usage or
 # configuration error.
+# failback_relink <origin-root>
+#
+# For every volume under <origin-root>, the link the platform opens the disk
+# through -- <mountpoint-of-root>/<volume-name> -- is made to point at
+# /dev/zvol/<volume> on THIS node. A link that already does is left alone; a
+# path that exists and is not a symlink is not touched (it is the platform's
+# or the operator's, and replacing it blind is how a disk goes missing). Prints
+# one line per link it changed.
+failback_relink()
+{
+    local _root _mp _vols _v _name _link _want _have
+
+    _root=$1
+    _mp=$( zfs_get mountpoint "${_root}" 2>/dev/null ) || return 1
+    case "${_mp}" in /*) ;; *) return 0 ;; esac   # none or legacy: nothing to link
+
+    _vols=$( zfs_volumes_r "${_root}" 2>/dev/null ) || _vols=""
+    for _v in ${_vols}; do
+        _name=${_v##*/}
+        _link="${_mp}/${_name}"
+        _want="/dev/zvol/${_v}"
+        if [ -e "${_link}" ] && [ ! -h "${_link}" ]; then
+            printf '  %s exists and is not a symlink; left alone\n' "${_link}"
+            continue
+        fi
+        _have=$( readlink "${_link}" 2>/dev/null ) || _have=""
+        [ "${_have}" = "${_want}" ] && continue
+        ln -shf "${_want}" "${_link}" || return 1
+        printf '  relinked %s -> %s (it pointed at %s)\n' "${_link}" "${_want}" "${_have:-nothing}"
+    done
+    return 0
+}
+
 failback_run()
 {
-    local _guest _discard _self _interim _addr _tmp _held _running _now
+    local _guest _discard _self _interim _addr _tmp _held _running _now _mp _cur
     local _root _ds _dslist _tail _ids _iroot _base _final _written _total
     local _to _line _evidence _lineage _sroot _sysdir
 
@@ -692,6 +725,22 @@ failback_run()
     # is on the node -- the guest is stopped or held here by precondition, so
     # there is nothing using them, and doing it explicitly means the failure
     # mode is "this dataset is busy" rather than a receive that half-worked.
+    # A MOUNTPOINT THE ORIGIN SET LOCALLY IS RECORDED FIRST (issue #10). The
+    # receive is told -x mountpoint, which keeps the INTERIM's value out, but a
+    # `zfs recv -F` rollback has been seen to leave the origin's own local
+    # mountpoint behind as well: the dataset came back at the pool's inherited
+    # default, the platform found an empty directory where the guest's data
+    # path should be, and reported the guest unregistered. The value and its
+    # source are taken now, while they are still true, and put back below.
+    : > "${_tmp}/mountpoints"
+    for _ds in ${_dslist}; do
+        zfs_is_volume "${_ds}" && continue
+        _mp=$( zfs_get_source mountpoint "${_ds}" 2>/dev/null ) || continue
+        case "${_mp}" in
+            *"${FAILBACK_TAB}local") printf '%s\t%s\n' "${_ds}" "${_mp%"${FAILBACK_TAB}"*}" >> "${_tmp}/mountpoints" ;;
+        esac
+    done
+
     printf '%s\n' "${_dslist}" | tr ' ' '\n' | LC_ALL=C sort -r > "${_tmp}/deepest"
     while IFS= read -r _ds || [ -n "${_ds}" ]; do
         [ -n "${_ds}" ] || continue
@@ -726,6 +775,20 @@ failback_run()
             "${_ids}" "${_ds}" "${_base}" "${_final}"
     done < "${_tmp}/plan"
 
+    # The recorded local mountpoints go back before anything is mounted, so
+    # the mount lands where the platform looks (issue #10).
+    while IFS="${FAILBACK_TAB}" read -r _ds _mp || [ -n "${_ds}" ]; do
+        [ -n "${_ds}" ] || continue
+        _cur=$( zfs_get mountpoint "${_ds}" 2>/dev/null ) || _cur=""
+        [ "${_cur}" = "${_mp}" ] && continue
+        if ! zfs_set "mountpoint=${_mp}" "${_ds}"; then
+            printf 'failback: FAIL (%s came home but its mountpoint %s could not be restored; it reads %s)\n' \
+                "${_ds}" "${_mp}" "${_cur}"
+            return 1
+        fi
+        printf '  restored mountpoint %s on %s (the receive had left %s)\n' "${_mp}" "${_ds}" "${_cur:-nothing}"
+    done < "${_tmp}/mountpoints"
+
     # Mounted again, root first, because the receive was told -u: nothing in
     # seance mounts by accident, and the guest cannot start over an unmounted
     # dataset.
@@ -749,6 +812,18 @@ failback_run()
         fi
         printf '  mounted %s\n' "${_ds}"
     done
+
+    # THE DISK LINKS COME HOME POINTING AT THE INTERIM (issue #10). Promotion
+    # writes <data>/<vol> -> /dev/zvol/<standby copy>/<vol> INSIDE the guest's
+    # dataset so bhyve finds the replica's volume (promote_relink); the reverse
+    # stream brings that link back verbatim, and on the origin it names a path
+    # that does not exist, so the guest starts and dies on "Could not open
+    # backing file". Re-point every volume's link at this node's own zvol.
+    if ! failback_relink "${_root}"; then
+        printf 'failback: FAIL (%s is home but a disk link could not be pointed at it; nothing has been started)\n' \
+            "${_root}"
+        return 1
+    fi
 
     # --- 4. unregister and unmount on the interim -------------------------
     if ! failback_remote "${_addr}" "${_guest}" unregister > "${_tmp}/unreg" 2>&1; then

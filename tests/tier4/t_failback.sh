@@ -266,6 +266,13 @@ zfs_mount()
 W_VOLUMES=""
 
 # shellcheck disable=SC2329
+zfs_volumes_r()
+{
+    [ -n "${W_VOLUMES}" ] && printf '%s\n' "${W_VOLUMES}"
+    return 0
+}
+
+# shellcheck disable=SC2329
 zfs_is_volume()
 {
     case "
@@ -300,11 +307,40 @@ zfs_exists()
     [ "${W_SYSMIRROR}" = "exists" ]
 }
 
+# The origin root's mountpoint, as the pool answers it: W_MP_LOCAL is what the
+# operator set (source local) and is what the record step sees; W_MP_NOW is
+# what `zfs get` answers at the moment, which a receive may have reset to the
+# pool's default. Empty W_MP_LOCAL means nothing was set locally.
+W_MP_LOCAL=""
+W_MP_NOW=""
+
+# shellcheck disable=SC2329
+zfs_get()
+{
+    case "$1 $2" in
+        "mountpoint ${ORIGIN_DS}") printf '%s\n' "${W_MP_NOW}" ;;
+        *) printf '\n' ;;
+    esac
+}
+
+# shellcheck disable=SC2329
+zfs_get_source()
+{
+    case "$1 $2" in
+        "mountpoint ${ORIGIN_DS}")
+            if [ -n "${W_MP_LOCAL}" ]; then printf '%s\tlocal\n' "${W_MP_LOCAL}"
+            else printf '%s\tinherited from pool0\n' "${W_MP_NOW}"; fi ;;
+        *) printf -- '-\t-\n' ;;
+    esac
+}
+
 # shellcheck disable=SC2329
 zfs_set()
 {
     case "$1" in
-        mountpoint=*) W_SYSPATH=${1#mountpoint=} ;;
+        mountpoint=*)
+            W_SYSPATH=${1#mountpoint=}
+            [ "$2" = "${ORIGIN_DS}" ] && W_MP_NOW=${1#mountpoint=} ;;
     esac
     printf 'set %s %s\n' "$1" "$2" >> "${WORLD_DIR}/mounts.log"
 }
@@ -400,6 +436,8 @@ world()
 
     W_WRITTEN=$1
     W_MOUNTED=yes
+    W_MP_LOCAL=""
+    W_MP_NOW=""
     W_SYSMIRROR=exists
     W_SYSMIRROR_HAS_GUEST=yes
     W_SYSPATH=""
@@ -416,7 +454,7 @@ failback()
     FB_RC=$?
 }
 
-t_plan 62
+t_plan 70
 
 # ---------------------------------------------------------------------------
 # THE REFUSAL
@@ -716,6 +754,56 @@ t_like "$( cat "${WORLD_DIR}/mounts.log" )" "^inherit mountpoint ${ORIGIN_DS}\$"
     "the root dataset goes back to mountpoint=none"
 t_unlike "$( cat "${WORLD_DIR}/mounts.log" )" "inherit.* ${VOL_DS}\$" \
     "and no inherit is attempted on the volume"
+W_VOLUMES=""
+
+# ---------------------------------------------------------------------------
+# What the receive leaves behind on the origin (issue #10): the disk link that
+# travelled inside the dataset still points at the interim's zvol, and a
+# mountpoint the origin had set locally is gone. Both are put right before the
+# guest is started.
+# ---------------------------------------------------------------------------
+world 0 bravo
+W_VOLUMES="${VOL_DS}"
+printf 'adapter_guest_datasets arc01\tok\t%s\\n%s\n' "${ORIGIN_DS}" "${VOL_DS}" >> "${SEANCE_MOCK_SCRIPT}"
+{
+    printf '%s/dsk1.vhd@seance-alpha-%s\n' "${INTERIM_DS}" "${T2}"
+    printf '%s/dsk1.vhd@%s\n' "${INTERIM_DS}" "${FINAL}"
+} >> "${WORLD_DIR}/interim-snaps"
+HOME_MP="${WORLD_DIR}/vm/arc01"; mkdir -p "${HOME_MP}"
+# the link as the reverse stream delivers it: the interim's zvol path
+ln -s "/dev/zvol/${INTERIM_DS}/dsk1.vhd" "${HOME_MP}/dsk1.vhd"
+W_MP_LOCAL="${HOME_MP}"     # the operator set it: data lives at the VM path
+W_MP_NOW="/pool0/arc01"     # and the receive has left the pool's default
+failback 1
+t_is "${FB_RC}" "0" "the failback completes"
+t_like "$( cat "${WORLD_DIR}/mounts.log" )" "^set mountpoint=${HOME_MP} ${ORIGIN_DS}\$" \
+    "the origin's local mountpoint is set back on the root before it is mounted"
+t_like "$( cat "${FB_OUT}" )" "restored mountpoint ${HOME_MP} on ${ORIGIN_DS}" \
+    "and the restore is said, with what the receive had left"
+t_is "$( readlink "${HOME_MP}/dsk1.vhd" )" "/dev/zvol/${VOL_DS}" \
+    "the disk link points at THIS node's zvol, not the interim's"
+t_like "$( cat "${FB_OUT}" )" "relinked ${HOME_MP}/dsk1.vhd -> /dev/zvol/${VOL_DS}" \
+    "and the relink is said, naming where it had pointed"
+# the order: the mountpoint is restored BEFORE the mount, the link after it
+t_like "$( tr '\n' ' ' < "${WORLD_DIR}/mounts.log" )" "set mountpoint=${HOME_MP} ${ORIGIN_DS} .*mount ${ORIGIN_DS} " \
+    "restore precedes mount"
+
+# a mountpoint the origin never set locally is not touched, and a link that
+# already points home is left alone
+world 0 bravo
+W_VOLUMES="${VOL_DS}"
+printf 'adapter_guest_datasets arc01\tok\t%s\\n%s\n' "${ORIGIN_DS}" "${VOL_DS}" >> "${SEANCE_MOCK_SCRIPT}"
+{
+    printf '%s/dsk1.vhd@seance-alpha-%s\n' "${INTERIM_DS}" "${T2}"
+    printf '%s/dsk1.vhd@%s\n' "${INTERIM_DS}" "${FINAL}"
+} >> "${WORLD_DIR}/interim-snaps"
+HOME_MP="${WORLD_DIR}/vm/arc01b"; mkdir -p "${HOME_MP}"
+ln -s "/dev/zvol/${VOL_DS}" "${HOME_MP}/dsk1.vhd"
+W_MP_LOCAL=""; W_MP_NOW="${HOME_MP}"
+failback 1
+t_is "${FB_RC}" "0" "the failback completes with nothing to restore"
+t_unlike "$( cat "${WORLD_DIR}/mounts.log" )" "^set mountpoint=.* ${ORIGIN_DS}\$" \
+    "an inherited mountpoint on the origin is not set (the mirror's own set is unrelated)"
 W_VOLUMES=""
 
 t_done
