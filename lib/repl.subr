@@ -931,8 +931,14 @@ exit 0"
 #              -x mountpoint load-bearing rather than merely present.
 #
 # Filesystems only: a zvol (a bhyve guest's disk) has neither mountpoint nor
-# canmount, and asking it for one fails the whole tick -- seen live as a replica
-# going stale for hours with "incremental send ... failed" in syslog.
+# canmount, and asking it for one fails -- seen live, one stray error line per
+# tick for one guest, which sent the reader the wrong way (issue #7).
+#
+# A `for` over the listing, not a `while read` behind a pipe (issue #11): an
+# `exit 1` inside a piped `while` leaves only the pipeline's subshell, and the
+# string then ran on to its final `exit 0`, so a replica whose law could NOT be
+# enforced was reported as fine. Dataset names carry no whitespace, so the
+# word split is exact, and an exit here is the command's exit.
 #
 # Prints one line per action, and nothing when the law already held.
 repl_remote_enforce_law()
@@ -948,7 +954,8 @@ repl_remote_enforce_law()
 
     _cmd="root='${_root}'
 guest='${_guest}'
-zfs list -H -o name -t filesystem -r \"\$root\" 2>/dev/null | while read -r d; do
+list=\$( zfs list -H -o name -t filesystem -r \"\$root\" 2>/dev/null ) || { printf 'cannot list %s\n' \"\$root\" >&2; exit 1; }
+for d in \$list; do
     src=\$( zfs get -H -o source mountpoint \"\$d\" )
     if [ \"\$src\" = 'local' ] || [ \"\$src\" = 'received' ]; then
         zfs inherit mountpoint \"\$d\" || exit 1
