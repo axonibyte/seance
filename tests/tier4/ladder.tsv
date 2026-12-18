@@ -24,6 +24,9 @@
 #              kernel=<same|differs>
 #              guest=<web01|db01> web01 is a jail, db01 a bhyve VM
 #              data=<none|zero|relative|jailshape|travels>
+#              disk=<zvol|file>   a VM's disk as a zvol under its dataset (the
+#                                 default) or as a file inside it, which makes
+#                                 the replica jail-shaped to the relinker
 #                                 what the guest's own configuration says about
 #                                 where its data lives, and whether that
 #                                 configuration travels inside its own replica
@@ -180,3 +183,4 @@ replica-unnamed	replica=unnamed	-	abort	fence:mock	-	1
 replica-unnamed-forced	replica=unnamed	all	abort	fence:mock	-	1
 sysdir-stale	sysdir=stale	-	proceed	fence:mock	-	0
 sysdir-stale-mirror-absent	sysdir=stale mirror=absent	-	abort	fence:mock	-	1
+vm-sys-in-replica	guest=db01 disk=file data=travels sysdir=absent mirror=absent	-	proceed	fence:mock	-	0

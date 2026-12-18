@@ -230,6 +230,7 @@ zfs_filesystems_r()
 zfs_volumes_r()
 {
     [ "${W_GUESTTYPE}" = "bhyve" ] || return 0
+    [ "${W_DISK:-zvol}" = "file" ] && return 0
     printf '%s/dsk1.vhd\n' "$1"
 }
 
@@ -407,6 +408,13 @@ zfs_mount()
     _at=$( w_mountpoint "$1" ) || return 0
     mkdir -p "${_at}" || return 1
 
+    # And the dataset's CONTENT is there too: a configuration that travels
+    # inside the replica (D-84 item 3) is in the dataset whether it is
+    # borrowed read-only (zfs_mount_ro, above) or mounted for real here.
+    if [ "${W_TRAVELS}" = "1" ] && [ "$1" = "${W_GUESTROOT}" ]; then
+        w_rcconf "${W_MIRROR_GUEST}" > "${_at}/rc.conf_${W_MIRROR_GUEST}"
+    fi
+
     return 0
 }
 
@@ -537,6 +545,7 @@ world_build()
     _succ=default
     _override=-
     _data=none
+    _disk=zvol
     _platform=agree
     _replica=named
 
@@ -567,6 +576,7 @@ world_build()
             succ)    _succ=${_v} ;;
             override) _override=${_v} ;;
             data)     _data=${_v} ;;
+            disk)     _disk=${_v} ;;
             platform) _platform=${_v} ;;
             replica)  _replica=${_v} ;;
             *)
@@ -619,6 +629,9 @@ world_build()
     # whose data is at the jail-shaped path.
     W_DATA=${_data}
     W_TRAVELS=0
+    # disk=file: a VM whose disk is a FILE in its dataset, not a zvol -- the
+    # replica then has no volumes and reads as jail-shaped to promote_relink.
+    W_DISK=${_disk}
     case "${_data}" in
         none|zero)  W_DATAPATH="" ;;
         relative)   W_DATAPATH="" ;;

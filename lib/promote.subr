@@ -2391,6 +2391,35 @@ promote_guest_promote()
         _rcfile="${_sysdir}/rc.conf_${_guest}"
         promote_note "${_guest}: its configuration travelled inside its own replica" \
             "(${_sysdir} resolves into it, and carries rc.conf_${_guest})"
+    elif [ -r "${_mp}/rc.conf_${_guest}" ] &&
+         { [ -z "${_sysdir}" ] || [ ! -e "${_sysdir}" ]; }; then
+        # THE REPLICA ITSELF IS THE AUTHORITY (issue #9). A VM whose
+        # ${jailsysdir}/<n> on its home node is a symlink into its data
+        # directory carries rc.conf_<n> at the root of its replica. On a
+        # survivor that holds NO ${jailsysdir}/<n> at all, the branch above
+        # cannot say "travelled" -- it is a fact about where a directory
+        # resolves, and there is no directory -- and the mirror path then
+        # aborts, because the dead node never mirrored a guest whose sys
+        # directory IS its data (repl_sys_travels). Seen on a live drill: the
+        # one guest whose replica is file-backed (so promote_relink made it a
+        # jail's links, no sys link) aborted while its zvol-backed sibling, for
+        # which the link existed, went through. What is at the replica's root
+        # is the guest's own, written by the dead node on its last tick; the
+        # D-187 hazard (a stale copy of the survivor's) cannot apply when the
+        # survivor has no copy. So read it from there, and give the platform
+        # the link its home node had.
+        _rcfile="${_mp}/rc.conf_${_guest}"
+        if [ -z "${_sysdir}" ]; then
+            _sysdir="$( adapter_fact jailsysdir )/${_guest}"
+        fi
+        promote_undo "rm -f ${_sysdir}"
+        if ! ln -s "${_mp}" "${_sysdir}"; then
+            seance_log err "promote ${_guest}: cannot link ${_sysdir} -> ${_mp}"
+            return 1
+        fi
+        promote_note "${_guest}: its configuration travelled inside its own replica" \
+            "(rc.conf_${_guest} at its data root ${_mp}; this node held no" \
+            "${_sysdir}, so it is now a link there, as on its home node)"
     else
         promote_note "${_guest}: its configuration did not travel inside its own" \
             "datasets; restoring it from ${PROMOTE_DEAD}'s configuration mirror" \
