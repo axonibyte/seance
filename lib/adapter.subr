@@ -509,6 +509,85 @@ adapter_guest_names_local()
     done | sort -u
 }
 
+# _adapter_local_rows
+#
+# Read a `cbsd jls`/`cbsd bls` listing produced with
+# `header=0 display=nodename,jname,emulator,astart,status` on stdin and print
+# only THIS node's rows, with the nodename column removed, in the four-field
+# shape _adapter_list_rows reads.
+#
+# WHY THE NODE NAME, AND NOT THE EMULATOR GAP (issue #8). On a clustered node
+# `cbsd bls`/`jls` list every peer's guests too. Until now the only way this
+# adapter told a peer's row from its own was that CBSD prints the emulator of a
+# row it could not fill as "0" (bls) or "-" (jls) (D-171). That is true only
+# while this node holds NO copy of the peer's inventory. CBSD refreshes those
+# copies itself (`update remote inventory ... loop_per_retrinv`), and a node
+# that holds a fresh one prints the peer's real emulator -- the row then looks
+# local, adapter_guest_running answers "no such guest on this node", and
+# adapter_guest_list FAILS. Seen on two nodes of one cluster: every repl tick
+# failed for hours, with one syslog line each, and the status screen on the
+# other nodes stayed green. The listing carries the owning node's name in its
+# first column; that is the fact, and this reads it.
+#
+# A row whose node is not this one is skipped, once per node, with its name.
+# A line whose first field is not a node name at all (CBSD writes some of its
+# own errors to stdout, D-185) fails the call with rc 2, as a short listing
+# must: nothing below this line can be trusted to be complete.
+_adapter_local_rows()
+{
+    local _node _rest _rc _self
+
+    _self=${ADAPTER_NODENAME}
+    _rc=0
+
+    while IFS= read -r _line || [ -n "${_line}" ]; do
+        [ -n "${_line}" ] || continue
+        # leading whitespace is CBSD's column alignment, never content
+        _line=${_line#"${_line%%[! 	]*}"}
+        _node=${_line%%[ 	]*}
+        _rest=${_line#"${_node}"}
+        _rest=${_rest#"${_rest%%[! 	]*}"}
+
+        if [ "${_node}" = "${_self}" ] && [ -n "${_self}" ]; then
+            printf '%s\n' "${_rest}"
+            continue
+        fi
+
+        # A peer's row is still a ROW: four fields after the node, the first a
+        # guest name. CBSD's own error text ("Unable to fetch vm data from: ...")
+        # starts with a word that passes for a node name; its shape does not.
+        # shellcheck disable=SC2086
+        #   Deliberate word splitting: the fields are the shape being checked.
+        set -- ${_rest}
+        if _adapter_node_ok "${_node}" && [ $# -eq 4 ] && _adapter_name_ok "$1"; then
+            _adapter_skip_once "skipping the guests of ${_node}: it is another node of the" \
+                "cluster, and seance replicates and promotes what THIS node hosts." \
+                "(first row seen: ${_rest})"
+            continue
+        fi
+
+        _adapter_diag "THE PLATFORM'S LISTING CONTAINS A LINE THAT IS NOT A GUEST ROW:" \
+            "[${_line}]. Its first field is not a node name. This is usually CBSD" \
+            "writing an error onto its own stdout, and it means the listing may be" \
+            "SHORT -- guests this node hosts may be missing from it. seance will" \
+            "not read past it and will not guess what is missing."
+        _rc=2
+    done
+
+    return "${_rc}"
+}
+
+# _adapter_node_ok <word>  -- is <word> shaped like a node name (a hostname:
+# letters, digits, dots and dashes, starting with a letter or digit)?
+_adapter_node_ok()
+{
+    case "${1:-}" in
+        ''|[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789]*) return 1 ;;
+        *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-]*) return 1 ;;
+    esac
+    return 0
+}
+
 # _adapter_list_rows
 #
 # Read a `cbsd jls`/`cbsd bls` listing produced with
@@ -687,7 +766,7 @@ adapter_guest_list()
 
     for _cmd in jls bls; do
         _out=$( _adapter_cbsd "${_cmd}" header=0 \
-            display=jname,emulator,astart,status )
+            display=nodename,jname,emulator,astart,status )
         _prc=$?
 
         if [ "${_prc}" -ne 0 ]; then
@@ -695,6 +774,9 @@ adapter_guest_list()
             return 1
         fi
 
+        [ -n "${_out}" ] || continue
+
+        _out=$( printf '%s\n' "${_out}" | _adapter_local_rows ) || _rc=2
         [ -n "${_out}" ] || continue
 
         _out=$( printf '%s\n' "${_out}" | _adapter_list_rows ) || _rc=2
@@ -770,11 +852,15 @@ _adapter_guest_row()
 
     for _cmd in jls bls; do
         _out=$( _adapter_cbsd "${_cmd}" header=0 \
-            display=jname,emulator,astart,status jname="${_name}" ) || _out=""
+            display=nodename,jname,emulator,astart,status jname="${_name}" ) || _out=""
 
         [ -n "${_out}" ] || continue
 
-        # The listing is whitespace-aligned, so the first field is the jname.
+        # This node's rows only (a peer's guest of the same name is not ours),
+        # and a listing with a line that is not a row is refused, as in
+        # adapter_guest_list. Then the name: the listing is whitespace-aligned,
+        # so the first field is the jname.
+        _out=$( printf '%s\n' "${_out}" | _adapter_local_rows ) || return 2
         _out=$( printf '%s\n' "${_out}" | awk -v n="${_name}" '$1 == n' )
         [ -n "${_out}" ] || continue
 

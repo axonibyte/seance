@@ -51,7 +51,7 @@ rows()
     RRC=$?
 }
 
-t_plan 104
+t_plan 115
 
 # --- a listing of the shape CBSD prints --------------------------------------
 rows 'web01  jail   1  On
@@ -341,21 +341,26 @@ _adapter_cbsd()
         return 0
     fi
 
+    # The listing carries the owning node first (issue #8): this node's rows
+    # under its own name, and one row of a peer's -- with a REAL emulator, which
+    # is how a peer's guest prints on a node that holds a copy of its inventory.
     case "$1" in
         jls)
             case "${_jname}" in
-                web01) printf 'web01  jail   1  On\n' ;;
-                arc01) printf 'arc01  jail   0  Slave\n' ;;
-                off01) printf 'off01  jail   1  Off\n' ;;
+                web01) printf 'alpha  web01  jail   1  On\n' ;;
+                arc01) printf 'alpha  arc01  jail   0  Slave\n' ;;
+                off01) printf 'alpha  off01  jail   1  Off\n' ;;
             esac
-            printf 'old01  jail   1  Unregister\n'
-            printf 'OLD02  jail   1  Unregister\n'
+            printf 'alpha  old01  jail   1  Unregister\n'
+            printf 'alpha  OLD02  jail   1  Unregister\n'
+            printf 'bravo  web01  jail   1  On\n'
             ;;
         bls)
             case "${_jname}" in
-                db01) printf 'db01   bhyve  1  Off\n' ;;
-                vm01) printf 'vm01   bhyve  1  Off\n' ;;
+                db01) printf 'alpha  db01   bhyve  1  Off\n' ;;
+                vm01) printf 'alpha  vm01   bhyve  1  Off\n' ;;
             esac
+            printf 'bravo  far02  bhyve  1  On\n'
             ;;
         # CBSD's mutating verbs talk on STDOUT, refusals included -- `cbsd
         # jstart` on a jail in slave mode prints "Jail in slave mode..."
@@ -372,6 +377,7 @@ _adapter_cbsd()
 }
 
 ADAPTER_READY=1
+ADAPTER_NODENAME=alpha
 ADAPTER_WORKDIR=/wd
 ADAPTER_JAILDATADIR=/wd/jails-data
 ADAPTER_JAILSYSDIR=/wd/jails-system
@@ -721,5 +727,51 @@ t_like "$( cat "${DIR}/off01.err" )" '/wd/jails-data/off01-data is inside pool0/
 
 t_rc 1 "a guest this node does not have has no datasets" \
     -- adapter_guest_datasets gone01
+
+# ---------------------------------------------------------------------------
+# The node column (issue #8): this node's rows pass, a peer's are skipped BY
+# NAME, and a line whose first field is not a node name refuses the listing.
+# ---------------------------------------------------------------------------
+#
+# The fixture that found this: a node holding a fresh copy of its peer's
+# inventory prints the peer's guests with their real emulator, so the "0"/"-"
+# gap that D-177 reads is simply absent, the rows look local, and the probe
+# that follows says "no such guest on this node" and fails the whole listing.
+ADAPTER_NODENAME=alpha
+lrows()
+{
+    rm -f "$( _adapter_skip_log )"
+    LROWS=$( printf '%s\n' "$1" | _adapter_local_rows 2> "${DIR}/lerr" )
+    LRC=$?
+}
+lrows 'alpha  web01  jail   1  On
+bravo  db01   bhyve  1  On
+alpha  arc01  jail   0  Slave
+charlie  far02  jail  1  Off'
+t_is "${LROWS}" "web01  jail   1  On
+arc01  jail   0  Slave" "this node's rows pass through without the node column"
+t_is "${LRC}" "0" "and a peer's rows do not fail the listing"
+t_like "$( cat "${DIR}/lerr" )" 'skipping the guests of bravo' \
+    "a peer's rows are skipped by the peer's NAME, real emulator or not"
+t_like "$( cat "${DIR}/lerr" )" 'skipping the guests of charlie' \
+    "each peer once"
+t_is "$( grep -c 'skipping the guests of' "${DIR}/lerr" )" "2" \
+    "and only once per peer, however many rows it has"
+
+lrows 'alpha  web01  jail   1  On
+Unable to fetch vm data from: /wd/jails-system/db01/local.sqlite
+alpha  arc01  jail   0  Slave'
+t_is "${LRC}" "2" "a line whose first field is not a node name refuses the listing"
+t_like "$( cat "${DIR}/lerr" )" 'NOT A GUEST ROW' "and says why, in the D-185 words"
+
+lrows '    alpha  web01  jail   1  On'
+t_is "${LROWS}" "web01  jail   1  On" "leading alignment whitespace is not content"
+t_is "${LRC}" "0" "and is no reason to refuse"
+
+ADAPTER_NODENAME=""
+lrows 'alpha  web01  jail   1  On'
+t_is "${LROWS}" "" "with no node name of its own, nothing is local"
+t_like "$( cat "${DIR}/lerr" )" 'skipping the guests of alpha' "and every row is a peer's"
+ADAPTER_NODENAME=alpha
 
 t_done
