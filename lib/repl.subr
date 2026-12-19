@@ -1490,7 +1490,7 @@ repl_peers()
 # draws between the two.
 repl_due()
 {
-    local _guest _home _now _cad _peer _rec _last _t _skew _ahead
+    local _guest _home _now _cad _peer _rec _last _t _skew _ahead _ts _rc _age _max
 
     _guest=$1
     _home=$2
@@ -1501,14 +1501,49 @@ repl_due()
         ''|*[!0123456789]*) return 0 ;;
     esac
 
+    _skew=$( conf_effective skew_tolerance ) || _skew=120
+    case "${_skew}" in
+        ''|*[!0123456789]*) _skew=120 ;;
+    esac
+    _max=$( conf_effective staleness_max "${_guest}" ) || _max=2700
+    case "${_max}" in
+        ''|*[!0123456789]*) _max=2700 ;;
+    esac
+
     _last=""
     for _peer in $( repl_peers "${_guest}" "${_home}" ); do
         _rec=$( repl_lag_read "${_guest}" "${_peer}" ) || return 0
+        _ts=${_rec%% *}
         _t=${_rec#* }
+        _rc=${_t#* }
         _t=${_t%% *}
         case "${_t}" in
             ''|*[!0123456789]*) return 0 ;;
         esac
+
+        # THE CADENCE GATES SUCCESS, NOT FAILURE (#5). The record is written
+        # by every attempt, including one that failed because the peer was
+        # away (repl_lag_fail, so that status can see the failure). Measuring
+        # the cadence from that attempt pushed the retry a whole cadence out
+        # while the replica was already past staleness_max and `promote
+        # --auto` would have refused it. A pair whose last tick failed is due
+        # now; so is a pair whose replica is already stale, whatever its tick
+        # said -- that is the escalation the threshold exists for, and waiting
+        # a cadence to act on it is the gate working against its purpose.
+        case "${_rc}" in
+            0|'') ;;
+            *)
+                seance_log notice "repl ${_guest}: the last tick to ${_peer} exited ${_rc};" \
+                    "due now rather than at the next cadence"
+                return 0 ;;
+        esac
+        if [ "${_ts}" != "-" ] && _age=$( pol_age "${_ts}" "${_now}" "${_skew}" ) &&
+           ! pol_is_stale "${_age}" "${_max}"; then
+            seance_log notice "repl ${_guest}: the replica on ${_peer} is ${_age}s old," \
+                "past staleness_max ${_max}s; due now rather than at the next cadence"
+            return 0
+        fi
+
         if [ -z "${_last}" ] || [ "${_t}" -gt "${_last}" ]; then
             _last=${_t}
         fi
@@ -1523,10 +1558,6 @@ repl_due()
     # nobody.
     if [ "${_last}" -gt "${_now}" ]; then
         _ahead=$(( _last - _now ))
-        _skew=$( conf_effective skew_tolerance ) || _skew=120
-        case "${_skew}" in
-            ''|*[!0123456789]*) _skew=120 ;;
-        esac
 
         if [ "${_ahead}" -gt "${_skew}" ]; then
             seance_log warning "repl ${_guest}: the newest lag record is" \

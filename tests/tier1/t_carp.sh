@@ -84,7 +84,7 @@ node_charlie_heir2=bravo
 node_charlie_vhid=3
 node_charlie_vhid_ip=192.0.2.103/32"
 
-t_plan 54
+t_plan 61
 
 printf '%s\n' "${RING}" > "${DIR}/ring.conf"
 t_rc 0 "the ring fixture parses" -- conf_load "${DIR}/ring.conf"
@@ -279,5 +279,49 @@ t_rc 1 "and carp_interface has nothing to say" -- carp_interface alpha
 t_rc 1 "and rendering refuses rather than printing an empty file" -- \
     carp_render_rc alpha
 t_rc 1 "the same for devd" -- carp_render_devd alpha
+
+# ---------------------------------------------------------------------------
+# status reads the vhid map and the kernel (#5, the cosmetic half)
+#
+# status said "not configured (no vhid map until the CARP milestone)" on a
+# node where verify passed every CARP check: the status screen was behind the
+# milestone. It now prints one row per vhid this node takes part in, with the
+# kernel's word on it. The kernel is an ifconfig shim here: a tier-1 test
+# measures the parsing, not the room.
+# ---------------------------------------------------------------------------
+# shellcheck source=../../lib/status.subr
+. "${T_ROOT}/lib/status.subr"
+
+SHIM="${DIR}/bin"
+mkdir -p "${SHIM}"
+cat > "${SHIM}/ifconfig" <<'IFC'
+#!/bin/sh
+case "${1:-}" in
+    vtnet0)
+        printf 'vtnet0: flags=8943<UP> metric 0 mtu 1500\n'
+        printf '\tinet 192.0.2.101 netmask 0xffffffff broadcast 192.0.2.101 vhid 1\n'
+        printf '\tcarp: MASTER vhid 1 advbase 1 advskew 0\n'
+        printf '\tinet 192.0.2.102 netmask 0xffffffff broadcast 192.0.2.102 vhid 2\n'
+        printf '\tcarp: BACKUP vhid 2 advbase 1 advskew 100\n'
+        exit 0 ;;
+    *)  printf 'ifconfig: interface %s does not exist\n' "${1:-}" >&2; exit 1 ;;
+esac
+IFC
+chmod 0755 "${SHIM}/ifconfig"
+PATH="${SHIM}:${PATH}"
+export PATH
+
+conf_load "${DIR}/ring.conf" || t_diag "ring.conf failed to load"
+t_is "$( status_carp_state vtnet0 1 )" "MASTER" "status_carp_state reads MASTER for a vhid the kernel advertises"
+t_is "$( status_carp_state vtnet0 2 )" "BACKUP" "and BACKUP for one it listens to"
+t_is "$( status_carp_state vtnet0 3 )" "absent" "a vhid the interface does not carry is absent"
+t_is "$( status_carp_state '' 1 )" "no-interface" "and with no interface configured it says so rather than guessing"
+t_is "$( status_carp_state vtnet9 1 )" "absent" "an interface ifconfig cannot read reads as absent, not as an error"
+
+conf_load "${DIR}/nocarp.conf" || t_diag "nocarp.conf failed to load"
+t_rc 1 "a fleet with no vhids still has no participation to report" -- carp_participation alpha
+conf_load "${DIR}/ring.conf" || t_diag "ring.conf failed to load"
+t_like "$( carp_participation alpha | head -1 )" "^alpha 1 192.0.2.101/32 0$" \
+    "the first participation row is this node's own vhid, which the status row is built from"
 
 t_done

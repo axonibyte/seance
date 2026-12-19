@@ -115,6 +115,13 @@ record()
     repl_lag_write web01 bravo "20260101T000000Z" "$1" 0
 }
 
+# record_full <replica_ts> <epoch> <rc>  -- the same pair, with every field chosen.
+record_full()
+{
+    : > "${WORLD_DIR}/logger.log"
+    repl_lag_write web01 bravo "$1" "$2" "$3"
+}
+
 # warned  -- what the gate told syslog about this decision, if anything.
 # Counted with awk rather than 'grep -c', which exits 1 when it counts zero:
 # `grep -c ... || echo 0` then prints its own 0 AND the fallback's, and the row
@@ -125,7 +132,7 @@ warned()
         "${WORLD_DIR}/logger.log" 2>/dev/null
 }
 
-t_plan 14
+t_plan 21
 
 # ---------------------------------------------------------------------------
 # The ordinary direction, unchanged
@@ -180,6 +187,51 @@ t_like "$( cat "${WORLD_DIR}/logger.log" )" \
 # node's `now`; before the fix this returned 1 (not due) three ticks running.
 record $(( NOW + 180 ))
 t_rc 0 "D-141's own case -- a clock stepped back 180s against a 60s cadence -- replicates" \
+    -- repl_due web01 alpha "${NOW}"
+
+# ---------------------------------------------------------------------------
+# A failed tick, or a replica already past staleness_max, is due now (#5)
+# ---------------------------------------------------------------------------
+#
+# THE DEFECT: the cadence clock is measured from the last ATTEMPT. A tick that
+# failed because the peer was unreachable moved the record on (repl_lag_fail,
+# so that status could see the failure) and thereby pushed the next try a
+# whole cadence out -- while the replica was already past staleness_max and an
+# automatic promotion would have refused it. Observed after a 2.5 h peer
+# outage: "WARN ... 3h01m old, past staleness_max" and, a minute later,
+# "repl G: not due yet (cadence 3600s)".
+
+conf_load "${CONF}" > /dev/null 2>&1
+record_full "20260101T000000Z" $(( NOW - 30 )) 1
+t_rc 0 "a record younger than the cadence whose last tick FAILED is due now" \
+    -- repl_due web01 alpha "${NOW}"
+t_like "$( cat "${WORLD_DIR}/logger.log" )" \
+    "repl web01: the last tick to bravo exited 1" \
+    "and says why, naming the pair and the exit status"
+
+record_full "20260101T000000Z" $(( NOW - 30 )) 0
+t_rc 1 "the same record with a clean tick is not due: cadence still gates success" \
+    -- repl_due web01 alpha "${NOW}"
+
+# A clean tick can still carry a replica that is past staleness_max -- the
+# peer acknowledged nothing new (repl_lag_fail keeps the previous timestamp,
+# and so does a tick that sent nothing). Age is measured from the REPLICA's
+# timestamp, the same arithmetic status uses, against the same threshold.
+old_ts=$( date -u -r $(( NOW - 181 )) +%Y%m%dT%H%M%SZ 2>/dev/null || date -u -d "@$(( NOW - 181 ))" +%Y%m%dT%H%M%SZ )
+record_full "${old_ts}" $(( NOW - 30 )) 0
+t_rc 0 "a replica one second past staleness_max is due, cadence or not" \
+    -- repl_due web01 alpha "${NOW}"
+t_like "$( cat "${WORLD_DIR}/logger.log" )" \
+    "repl web01: the replica on bravo is 181s old, past staleness_max 180s" \
+    "and names the replica, its age and the threshold"
+
+fresh_ts=$( date -u -r $(( NOW - 180 )) +%Y%m%dT%H%M%SZ 2>/dev/null || date -u -d "@$(( NOW - 180 ))" +%Y%m%dT%H%M%SZ )
+record_full "${fresh_ts}" $(( NOW - 30 )) 0
+t_rc 1 "a replica exactly staleness_max old is still fresh (pol_is_stale's boundary), and not due" \
+    -- repl_due web01 alpha "${NOW}"
+
+record_full "-" $(( NOW - 30 )) 0
+t_rc 1 "a record with no replica timestamp yet is judged by cadence alone" \
     -- repl_due web01 alpha "${NOW}"
 
 # And the tolerance is read from the CONFIGURATION, not compiled in: a fleet

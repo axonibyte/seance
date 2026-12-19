@@ -78,6 +78,25 @@ status_age_human()
     fi
 }
 
+# status_carp_state <interface> <vhid>
+#
+# What the kernel says about one vhid on one interface: MASTER, BACKUP or
+# INIT from the "carp: <STATE> vhid <N> ..." line, "absent" when the vhid is
+# not on the interface, "no-interface" when the interface cannot be read.
+# Local only -- status never asks a peer anything (design §5).
+status_carp_state()
+{
+    local _if _vhid _st
+
+    _if=${1:-}
+    _vhid=${2:?}
+    [ -n "${_if}" ] || { printf 'no-interface\n'; return 0; }
+
+    _st=$( ifconfig "${_if}" 2>/dev/null |
+        awk -v v="${_vhid}" '/^[[:space:]]+carp:/ && $4 == v { print $2; exit }' )
+    printf '%s\n' "${_st:-absent}"
+}
+
 # status_peer_facts <peerkey> <conf-path> <outfile>
 #
 # One ssh per peer for both cross-mesh questions:
@@ -126,7 +145,7 @@ exit 0"
 # exit code described at the top of this file.
 status_report()
 {
-    local _tsv _home _now _skew _conf _lsha _lkern _tmp _pmap _phave
+    local _tsv _home _now _skew _conf _lsha _lkern _tmp _pmap _phave _part _cif _owner _vhid _vip _cstate
     local _guest _type _running _held _names _row _peer _peers _ghome
     local _rec _ts _tick _rc _age _age_h _verdict _max _fresh _total
     local _psha _pkern _line _guests
@@ -313,11 +332,26 @@ status_report()
 
     # --- CARP -------------------------------------------------------------
     #
-    # M1 reads CARP and does nothing with it, and there is no configuration
-    # key naming which vhid belongs to which node yet -- adding one here would
-    # be scaffolding for M3 (charter §7). So the line says what is true.
-    if [ "${_tsv}" -eq 0 ]; then
-        printf 'carp: not configured (no vhid map until the CARP milestone)\n'
+    # The vhid map lives in the configuration since M3 (node_<k>_vhid,
+    # node_<k>_vhid_ip): one row per vhid this node takes part in, with what
+    # the kernel says about it right now. A fleet without vhids says so
+    # rather than inventing a map (#5's cosmetic half: status used to say
+    # "not configured" while verify passed every CARP check on the same node).
+    if carp_configured && _part=$( carp_participation "${_home}" ); then
+        _cif=$( carp_interface "${_home}" ) || _cif=""
+        printf '%s\n' "${_part}" | while read -r _owner _vhid _vip _skew; do
+            _cstate=$( status_carp_state "${_cif}" "${_vhid}" )
+            if [ "${_tsv}" -eq 0 ]; then
+                printf 'carp: vhid %s (%s, %s) advskew %s: %s\n' \
+                    "${_vhid}" "${_owner}" "${_vip}" "${_skew}" "${_cstate}"
+            else
+                printf 'carp%s%s%s%s%s%s%s%s%s%s\n' "${STATUS_TAB}" "${_vhid}" \
+                    "${STATUS_TAB}" "${_owner}" "${STATUS_TAB}" "${_vip}" \
+                    "${STATUS_TAB}" "${_skew}" "${STATUS_TAB}" "${_cstate}"
+            fi
+        done
+    elif [ "${_tsv}" -eq 0 ]; then
+        printf 'carp: not configured (this fleet has no vhids)\n'
     else
         printf 'carp%snot-configured\n' "${STATUS_TAB}"
     fi
