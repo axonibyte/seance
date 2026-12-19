@@ -21,6 +21,11 @@
 #                                 that is somewhere else, or no heir at all
 #              lineage=<fresh|stale|skew|absent|empty0>
 #              claim=<-|charlie>  a living peer that already claims the guest
+#              hosts=<-|charlie|charlie:held>
+#                                 a living peer that HOSTS the guest without a
+#                                 claim (#4), or holds a held registration of it
+#              hostmute=<-|charlie> a living peer that answers placement but
+#                                 not `placement --hosted`
 #              kernel=<same|differs>
 #              guest=<web01|db01> web01 is a jail, db01 a bhyve VM
 #              data=<none|zero|relative|jailshape|travels>
@@ -110,6 +115,10 @@ lineage-absent	lineage=absent	-	abort	fence:mock	5 lineage	1
 lineage-absent-forced	lineage=absent	all	abort	fence:mock	5 lineage	1
 lineage-empty0	lineage=empty0	-	abort	fence:mock	5 lineage	1
 claim-by-peer	claim=charlie	-	stand-down	fence:mock	-	0
+hosted-by-peer	hosts=charlie	-	stand-down	fence:mock	-	0
+hosted-by-peer-forced	hosts=charlie	all	stand-down	fence:mock	-	0
+hosted-held-by-peer	hosts=charlie:held	-	proceed	fence:mock	-	0
+host-cannot-report	hostmute=charlie	-	abort	fence:mock	-	1
 peer-cannot-report	peermute=charlie	-	abort	fence:mock	-	1
 peer-cannot-report-forced	peermute=charlie	all	abort	fence:mock	-	1
 kernel-differs	kernel=differs	-	force-only	fence:mock	-	1

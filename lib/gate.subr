@@ -52,6 +52,7 @@
 # another to run, and both go through this name.
 GATE_REMOTE_PROG="seance"
 GATE_REMOTE_CMD="${GATE_REMOTE_PROG} placement"
+GATE_HOSTED_CMD="${GATE_REMOTE_PROG} placement --hosted"
 
 GATE_TAB=$( printf '\t.' )
 GATE_TAB=${GATE_TAB%.}
@@ -281,6 +282,101 @@ placement_remote()
             awk -F "${GATE_TAB}" -v p="${_peer}" \
                 '$1 == "placement" && NF >= 3 { print "claim\t" p "\t" $2 "\t" $3 }'
     done
+}
+
+# ---------------------------------------------------------------------------
+# Hosting, as distinct from claiming (#4)
+# ---------------------------------------------------------------------------
+#
+# A placement claim is what a node RECORDS when seance promotes a guest to it.
+# A guest moved by hand -- `cbsd` migration, a restore, an operator -- lives
+# on a node that claims nothing, and a promotion that consulted claims alone
+# would boot a second copy next to it. The stronger question is what a node
+# HOSTS right now, read live from its adapter: every guest it has registered,
+# whether it runs, and whether it is held (a held guest is one this node has
+# given up to a heir, so it does not count as hosted).
+#
+# hosted_report  -- this node's answer, printed for a peer that asked:
+#
+#   hosted<TAB><guest><TAB><running 0|1><TAB><held 0|1>   one per guest
+#   placement: hosted <n> guest(s)                         the verdict line
+#
+# It needs the adapter, so a node whose CBSD is down cannot answer -- and a
+# caller treats that as "did not answer", never as "hosts nothing".
+hosted_report()
+{
+    local _tmp _n
+
+    _tmp=$( seance_tmpdir ) || return 2
+    if ! adapter_guest_list > "${_tmp}/g" < /dev/null; then
+        printf 'placement: FAIL (this node cannot list its guests)\n'
+        return 1
+    fi
+    # name type astart status running -> name running held(status==2)
+    awk -F "${GATE_TAB}" 'NF >= 5 { print "hosted\t" $1 "\t" $5 "\t" ($4 == "2" ? 1 : 0) }' \
+        "${_tmp}/g"
+    _n=$( awk -F "${GATE_TAB}" 'NF >= 5 { n++ } END { print n + 0 }' "${_tmp}/g" )
+    printf 'placement: hosted %d guest(s)\n' "${_n}"
+    return 0
+}
+
+# hosted_remote <peerkeys...>
+#
+# What the living peers host, as records on stdout -- the same two kinds as
+# placement_remote and for the same reason (an unanswered living peer is not
+# evidence of anything):
+#
+#   host<TAB><peer><TAB><guest><TAB><running><TAB><held>
+#   peer<TAB><key><TAB>answered | failed
+hosted_remote()
+{
+    local _peer _addr _out
+
+    for _peer in "$@"; do
+        if ! _addr=$( seance_peer_addr "${_peer}" ); then
+            printf 'peer\t%s\tfailed\n' "${_peer}"
+            continue
+        fi
+        if ! _out=$( seance_ssh "${_addr}" "${GATE_HOSTED_CMD}" 2>/dev/null ) ||
+           ! printf '%s\n' "${_out}" | grep -q '^placement: hosted '; then
+            printf 'peer\t%s\tfailed\n' "${_peer}"
+            continue
+        fi
+        printf 'peer\t%s\tanswered\n' "${_peer}"
+        printf '%s\n' "${_out}" |
+            awk -F "${GATE_TAB}" -v p="${_peer}" \
+                '$1 == "hosted" && NF >= 4 { print "host\t" p "\t" $2 "\t" $3 "\t" $4 }'
+    done
+}
+
+# hosted_by <records-file> <guest>
+#
+# The peer that HOSTS <guest> -- registered and not held -- printed as
+# "<peer> running=<0|1>", rc 0; rc 1 when no answering peer hosts it. A held
+# registration is not hosting: it is the shape a home node keeps for a guest
+# it has given to a heir.
+hosted_by()
+{
+    local _hit
+
+    _hit=$( awk -F "${GATE_TAB}" -v g="${2:?}" \
+        '$1 == "host" && $3 == g && $5 == "0" { print $2 " running=" $4; exit }' "${1:?}" )
+    [ -n "${_hit}" ] || return 1
+    printf '%s\n' "${_hit}"
+}
+
+# hosted_answered <records-file> <peer>  -- rc 0 if that peer answered.
+hosted_answered()
+{
+    awk -F "${GATE_TAB}" -v p="${2:?}" \
+        '$1 == "peer" && $2 == p && $3 == "answered" { f = 1 } END { exit !f }' "${1:?}"
+}
+
+# hosted_names <records-file> <peer>  -- every guest that peer has registered,
+# held or not: the set a replica under that peer's key must belong to.
+hosted_names()
+{
+    awk -F "${GATE_TAB}" -v p="${2:?}" '$1 == "host" && $2 == p { print $3 }' "${1:?}"
 }
 
 # placement_claims <records-file> <guest>  -- the peer claiming <guest>, if any.

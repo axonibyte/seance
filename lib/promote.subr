@@ -126,6 +126,7 @@ PROMOTE_DISPOSITION=""      # proceed | abort | notify | force-only | deferred
                             #   | stand-down
 PROMOTE_STOPPED_RUNG=""     # "<n> <name>" when the ladder stopped
 PROMOTE_REACHABLE=""        # living peer keys, space separated
+PROMOTE_UNHOSTED=""         # living peers that could not say what they host (#4)
 PROMOTE_UNREPORTED=""       # living peers that could NOT state their placement
 PROMOTE_KERNEL=""           # same | differs | unknown
 PROMOTE_KERNEL_DETAIL=""
@@ -1750,6 +1751,15 @@ promote_claims_gather()
 
     PROMOTE_UNREPORTED=$( placement_silent "${PROMOTE_TMPDIR}/claims" )
     PROMOTE_UNREPORTED=${PROMOTE_UNREPORTED% }
+
+    # And what they HOST (#4): a claim is what seance recorded when it moved a
+    # guest; a guest moved by hand is hosted somewhere that claims nothing.
+    # The same once-per-run discipline, the same silence rule.
+    : > "${PROMOTE_TMPDIR}/hosted"
+    # shellcheck disable=SC2086
+    hosted_remote ${PROMOTE_REACHABLE} > "${PROMOTE_TMPDIR}/hosted"
+    PROMOTE_UNHOSTED=$( placement_silent "${PROMOTE_TMPDIR}/hosted" )
+    PROMOTE_UNHOSTED=${PROMOTE_UNHOSTED% }
 }
 
 # promote_actor <heir1> <heir2> <heir1-reachable>
@@ -1790,7 +1800,7 @@ promote_actor()
 promote_guest_disposition()
 {
     local _guest _ds _ts _self _now _peers _h1 _h2 _reach _actor _claim
-    local _max _skew _force _disp _rc _type _arc _order _who
+    local _max _skew _force _disp _rc _type _arc _order _who _host
 
     _guest=$1
     _ds=$2
@@ -1884,6 +1894,29 @@ promote_guest_disposition()
     if [ -n "${_claim}" ]; then
         promote_note "${_guest}: stand-down -- ${_claim} already claims it in its placement." \
             "Exactly one survivor acts, and it is not this one."
+        PROMOTE_GUEST_DISPOSITIONS="${PROMOTE_GUEST_DISPOSITIONS} ${_guest}=stand-down"
+        return 1
+    fi
+
+    # --- does a living peer HOST it, claim or no claim (#4) ----------------
+    #
+    # A guest moved by hand lives on a node that recorded no claim, and its
+    # replica under the dead node's key is months old. Forcing lineage past
+    # that staleness would boot the old copy next to the live one: two writers
+    # on one guest. So a guest any answering peer has registered and not held
+    # is never promoted here, forced or not; and a peer that answered ssh but
+    # not this question is the same silence as above, for the same reason.
+    if [ -n "${PROMOTE_UNHOSTED:-}" ]; then
+        promote_note "${_guest}: abort -- living peer(s) ${PROMOTE_UNHOSTED} could not" \
+            "say what they host, so nothing here can establish that ${_guest} is not" \
+            "already running on one of them (ssh <peer> ${GATE_HOSTED_CMD})."
+        PROMOTE_GUEST_DISPOSITIONS="${PROMOTE_GUEST_DISPOSITIONS} ${_guest}=abort"
+        return 1
+    fi
+    if _host=$( hosted_by "${PROMOTE_TMPDIR}/hosted" "${_guest}" ); then
+        promote_note "${_guest}: stand-down -- ${_host%% *} HOSTS it (${_host#* }) without a" \
+            "placement claim: it was moved there outside seance. The replica under" \
+            "${PROMOTE_DEAD} is an orphan; \"seance repl\" on ${_host%% *} retires it."
         PROMOTE_GUEST_DISPOSITIONS="${PROMOTE_GUEST_DISPOSITIONS} ${_guest}=stand-down"
         return 1
     fi

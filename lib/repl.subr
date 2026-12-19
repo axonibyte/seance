@@ -985,6 +985,141 @@ exit 0"
     seance_ssh "${_addr}" "${_cmd}"
 }
 
+# ---------------------------------------------------------------------------
+# Orphan replicas (#4)
+# ---------------------------------------------------------------------------
+#
+# The tick walks the guests THIS node has. A guest that left -- a CBSD
+# migration by hand, a restore elsewhere, a deletion -- drops out of that walk,
+# and the replica under this node's key on every peer stays exactly as the last
+# tick left it, carrying seance:guest and a lineage of @seance-<home>-* that
+# promote_estate reads as "a member of the dead node's estate". Months later a
+# `promote <home> --force` boots that copy next to the live guest.
+#
+# So the tick ends by looking at its own key on each peer: every child of
+# <standby_root>/<home>/ whose seance:guest this node has no guest called --
+# held or not, running or not -- is RETIRED: renamed under
+# <standby_root>/_retired/<home>/<name>-<ts>, never destroyed. `_retired` can
+# never be a node key (keys are [a-z0-9]+), so promote_estate, which
+# enumerates <standby_root>/<dead>/*, cannot see it; and the operator who
+# wants the data back has it, with seance:retired saying when and from where.
+#
+# What is NOT retired: the configuration mirror; a replica that records no
+# guest (verify names those; this cannot judge them); anything when this
+# node's own guest list did not come back whole (a short list is not a list of
+# guests that left); and nothing on a tick with a --guest or --peer filter,
+# which is by definition not a walk of everything.
+
+# repl_remote_children <address> <standby_root/home>
+#
+# "<dataset><TAB><seance:guest>" per direct child of that root on the peer,
+# nothing when the root does not exist there. rc 1 if the peer cannot list.
+repl_remote_children()
+{
+    local _addr _root _cmd
+
+    _addr=$1
+    _root=$2
+    repl_ds_safe "${_root}" || return 2
+
+    _cmd="root='${_root}'
+zfs list -H -o name \"\$root\" > /dev/null 2>&1 || exit 0
+zfs list -H -d 1 -o name,seance:guest -t filesystem \"\$root\" | awk -v r=\"\$root\" '\$1 != r'"
+    seance_ssh "${_addr}" "${_cmd}"
+}
+
+# repl_remote_retire <address> <dataset> <standby_root> <home> <ts>
+#
+# Rename one replica under <standby_root>/_retired/<home>/, with the law held
+# on the new parent and the move recorded on the dataset itself.
+repl_remote_retire()
+{
+    local _addr _ds _sroot _home _ts _cmd _base
+
+    _addr=$1
+    _ds=$2
+    _sroot=$3
+    _home=$4
+    _ts=$5
+    repl_ds_safe "${_ds}" || return 2
+    repl_ds_safe "${_sroot}" || return 2
+    repl_guest_safe "${_home}" || return 2
+    repl_ds_safe "${_ts}" || return 2
+    _base=${_ds##*/}
+
+    _cmd="ds='${_ds}'
+parent='${_sroot}/_retired/${_home}'
+new=\"\$parent/${_base}-${_ts}\"
+zfs list -H -o name \"\$parent\" > /dev/null 2>&1 || zfs create -p -o canmount=noauto -o mountpoint=none \"\$parent\" || exit 1
+zfs rename \"\$ds\" \"\$new\" || exit 1
+zfs set seance:retired='${_ts}' seance:retired_from='${_home}' \"\$new\" || exit 1
+printf '%s\\n' \"\$new\""
+    seance_ssh "${_addr}" "${_cmd}"
+}
+
+# repl_retire_orphans <home> <guests-file> <ts> <dry>
+#
+# For every peer this node replicates to: the children of this node's key
+# whose guest is not in <guests-file> (one name per line, THE WHOLE list).
+# Prints one line per orphan ("retired <peer>:<ds> -> <new>" or "would retire
+# ..."), and the count on stdout's last line is left to the caller's verdict.
+# rc 0 always: retirement is housekeeping, and a peer that cannot be asked is
+# logged and skipped, never a failed tick. Only peers that answered this
+# tick's liveness probe are visited (REPL_PROBE_UP), so a tick with nothing
+# due still contacts nobody.
+repl_retire_orphans()
+{
+    local _home _gfile _ts _dry _peer _addr _sroot _root _out _ds _guest _new _n
+
+    _home=$1
+    _gfile=$2
+    _ts=$3
+    _dry=$4
+    _n=0
+
+    for _peer in $( conf_nodes ); do
+        [ "${_peer}" = "${_home}" ] && continue
+        # Only peers THIS tick already reached (D-142's budget): the check
+        # rides on a connection the tick was making anyway, probes nobody,
+        # and leaves a peer the tick had no business with alone.
+        case " ${REPL_PROBE_UP} " in
+            *" ${_peer} "*) ;;
+            *) continue ;;
+        esac
+        _addr=$( seance_peer_addr "${_peer}" ) || continue
+        _sroot=$( repl_standby_root "${_peer}" ) || continue
+        _root="${_sroot}/${_home}"
+        repl_ds_safe "${_root}" || continue
+
+        if ! _out=$( repl_remote_children "${_addr}" "${_root}" 2>/dev/null ); then
+            seance_log notice "repl: ${_peer} could not list ${_root}; orphan check skipped there"
+            continue
+        fi
+        [ -n "${_out}" ] || continue
+
+        printf '%s\n' "${_out}" | while IFS="${REPL_TAB}" read -r _ds _guest; do
+            [ -n "${_ds}" ] || continue
+            [ "${_ds##*/}" = "${REPL_SYS_GUEST}" ] && continue
+            case "${_guest}" in ''|'-') continue ;; esac
+            awk -v g="${_guest}" '$1 == g { f = 1 } END { exit !f }' "${_gfile}" && continue
+
+            if [ "${_dry}" -eq 1 ]; then
+                printf 'would retire %s:%s (guest %s is not on this node)\n' "${_peer}" "${_ds}" "${_guest}"
+                continue
+            fi
+            if _new=$( repl_remote_retire "${_addr}" "${_ds}" "${_sroot}" "${_home}" "${_ts}" 2>&1 ); then
+                seance_log notice "repl: retired orphan replica ${_peer}:${_ds} (guest ${_guest}" \
+                    "is not on this node) -> ${_new}"
+                printf 'retired %s:%s -> %s\n' "${_peer}" "${_ds}" "${_new}"
+            else
+                seance_log err "repl: could not retire orphan replica ${_peer}:${_ds}: ${_new}"
+                printf 'could not retire %s:%s\n' "${_peer}" "${_ds}"
+            fi
+        done
+    done
+    return 0
+}
+
 # repl_remote_destroy <address> <dataset> <shortname>
 repl_remote_destroy()
 {
@@ -1989,6 +2124,14 @@ repl_tick()
     if [ "${_locked}" -eq 1 ]; then
         [ "${_failed}" -eq 0 ] && return 0
         return 1
+    fi
+
+    # --- replicas of guests that are no longer here (#4) -------------------
+    # Only on a walk of everything: a filtered tick knows nothing about the
+    # guests it did not visit.
+    if [ -z "${_gf}" ] && [ -z "${_pf}" ]; then
+        awk -F "${REPL_TAB}" 'NF > 0 { print $1 }' "${_tmp}/guests" > "${_tmp}/names"
+        repl_retire_orphans "${_home}" "${_tmp}/names" "${_ts}" "${_dry}"
     fi
 
     if [ "${_syspairs}" -gt 0 ] || [ "${_sysfailed}" -gt 0 ]; then

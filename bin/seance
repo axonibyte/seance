@@ -211,7 +211,7 @@ Verbs:
   gate [--check] [--release <guest>]
                      the resurrection gate: withhold any guest a living peer
                      still claims, and the whole estate if none answers
-  placement [--remote]
+  placement [--remote|--hosted]
                      print which guests this node hosts away from home;
                      --remote gathers the same from the living peers
   config [--check] [--file <path>]
@@ -589,13 +589,15 @@ seance_gate()
 # seance_placement [--remote]
 seance_placement()
 {
-    local _remote
+    local _remote _hosted
 
     _remote=0
+    _hosted=0
 
     while [ $# -gt 0 ]; do
         case "$1" in
             --remote) _remote=1 ;;
+            --hosted) _hosted=1 ;;
             *) seance_die 2 "placement: unknown argument: $1" ;;
         esac
         shift
@@ -607,7 +609,14 @@ seance_placement()
     # The LOCAL answer deliberately needs no adapter: this is the verb every
     # peer runs over ssh to answer "are you holding one of mine", and a node
     # whose CBSD is not up must still be able to say so. --remote needs to know
-    # which node it is, which is the adapter's fact.
+    # which node it is, which is the adapter's fact -- and so does --hosted,
+    # which is the OTHER question a peer asks: "what do you have registered,
+    # whoever it belongs to" (#4), read live from the adapter.
+    if [ "${_hosted}" -eq 1 ]; then
+        seance_adapter_init
+        hosted_report
+        return $?
+    fi
     [ "${_remote}" -eq 1 ] && seance_adapter_init
 
     placement_report "${_remote}"

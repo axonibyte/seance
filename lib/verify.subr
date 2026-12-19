@@ -275,7 +275,7 @@ verify_gate()
     return 0
 }
 
-# verify_replica_identity <standby-root> <peerkey>
+# verify_replica_identity <standby-root> <peerkey> [hosted-records-file]
 #
 # Every replica this node holds for <peer> must record which guest it is a
 # replica OF, in `seance:guest` on its root (D-183). This is a check about a
@@ -289,10 +289,11 @@ verify_gate()
 # is the only one entitled to say what its name is.
 verify_replica_identity()
 {
-    local _sroot _peer _base _kids _ds _name _n_ok _n_bad _bad _w
+    local _sroot _peer _base _kids _ds _name _n_ok _n_bad _bad _w _hosted
 
     _sroot=$1
     _peer=$2
+    _hosted=${3:-}
     _base="${_sroot}/${_peer}"
 
     zfs_exists "${_base}" || return 0
@@ -344,6 +345,23 @@ verify_replica_identity()
                 ;;
         esac
     done
+
+    # ORPHANS (#4): a replica of a guest its home no longer has. The home's own
+    # tick retires these; verify names them here, from the standby side, so a
+    # fleet whose home tick is not running still hears about them -- but only
+    # when the home ANSWERED what it hosts. Silence is not an empty estate.
+    if [ -n "${_hosted}" ] && [ -r "${_hosted}" ] && hosted_answered "${_hosted}" "${_peer}"; then
+        for _ds in ${_kids}; do
+            [ "${_ds##*/}" = "${REPL_SYS_GUEST}" ] && continue
+            _name=$( zfs_get seance:guest "${_ds}" 2>/dev/null ) || _name=""
+            case "${_name}" in ''|'-') continue ;; esac
+            hosted_names "${_hosted}" "${_peer}" | awk -v g="${_name}" '$1 == g { f = 1 } END { exit !f }' && continue
+            verify_warn "replica: ${_ds} belongs to ${_name}, which ${_peer} no longer hosts:" \
+                "an ORPHAN. A promotion of ${_peer} with --force=lineage would boot this" \
+                "stale copy wherever ${_name} now lives. \"seance repl\" on ${_peer} retires it" \
+                "(renamed under ${_sroot}/_retired/${_peer}/, nothing destroyed)."
+        done
+    fi
 
     if [ "${_n_bad}" -gt 0 ]; then
         verify_warn "replica: ${_n_bad} replica(s) of ${_peer} record no guest name" \
@@ -1079,6 +1097,8 @@ verify_report()
             verify_warn "standby: ${_peer} did not answer about ${_sroot}"
             continue
         fi
+        # what that peer hosts, for the orphan check below (#4)
+        hosted_remote "${_peer}" > "${_tmp}/hosted.${_peer}" 2>/dev/null
 
         while IFS= read -r _line || [ -n "${_line}" ]; do
             [ -n "${_line}" ] || continue
@@ -1102,7 +1122,7 @@ verify_report()
 
         # 5b. and what the replicas THIS node holds for that peer say they are
         # replicas OF (D-183) -- local datasets, under this node's own root.
-        [ -n "${_selfroot}" ] && verify_replica_identity "${_selfroot}" "${_peer}"
+        [ -n "${_selfroot}" ] && verify_replica_identity "${_selfroot}" "${_peer}" "${_tmp}/hosted.${_peer}"
     done
 
     # 6. the schedule

@@ -150,6 +150,17 @@ case "${cmd}" in
         echo "placement: answered"
         exit 0
         ;;
+    "seance placement --hosted")
+        case " ${WORLD_SSH_MUTE:-} ${WORLD_HOSTED_MUTE:-} " in
+            *" ${addr} "*)
+                echo "seance: not found" >&2
+                exit 127
+                ;;
+        esac
+        [ -r "${WORLD_DIR}/hosted.${addr}" ] && cat "${WORLD_DIR}/hosted.${addr}"
+        echo "placement: hosted 0 guest(s)"
+        exit 0
+        ;;
     *freebsd-version*)
         [ -r "${WORLD_DIR}/kernel.${addr}" ] && cat "${WORLD_DIR}/kernel.${addr}"
         exit 0
@@ -530,6 +541,8 @@ world_build()
     _fence=off
     _lineage=fresh
     _claim=-
+    _hosts=-
+    _hostmute=-
     _peermute=-
     _kernel=same
     _guest=web01
@@ -561,6 +574,8 @@ world_build()
             fence)   _fence=${_v} ;;
             lineage) _lineage=${_v} ;;
             claim)   _claim=${_v} ;;
+            hosts)   _hosts=${_v} ;;
+            hostmute) _hostmute=${_v} ;;
             peermute) _peermute=${_v} ;;
             kernel)  _kernel=${_v} ;;
             guest)   _guest=${_v} ;;
@@ -788,6 +803,24 @@ pool0/bravo/standby/alpha/${REPL_SYS_GUEST}"
         printf 'placement\t%s\talpha\n' "${_guest}" \
             > "${ROWDIR}/claims.${_claim}-mgmt.example.net"
     fi
+    # hosts=<peer>: that peer has the guest REGISTERED and running, and claims
+    # nothing (#4: a guest moved there by hand). hosts=<peer>:held is the
+    # home-shaped registration a node keeps for a guest it gave away.
+    case "${_hosts}" in
+        -) ;;
+        *:held)
+            printf 'hosted\t%s\t0\t1\n' "${_guest}" \
+                > "${ROWDIR}/hosted.${_hosts%:held}-mgmt.example.net" ;;
+        *)
+            printf 'hosted\t%s\t1\t0\n' "${_guest}" \
+                > "${ROWDIR}/hosted.${_hosts}-mgmt.example.net" ;;
+    esac
+    if [ "${_hostmute}" != "-" ]; then
+        WORLD_HOSTED_MUTE="${_hostmute}-mgmt.example.net"
+    else
+        WORLD_HOSTED_MUTE=""
+    fi
+    export WORLD_HOSTED_MUTE
 
     # --- the notification command ------------------------------------------
     case "${_notify}" in
@@ -1013,7 +1046,7 @@ fi
 # One assertion per row, plus the twenty-five named assertions below. A table
 # with no rows would have produced a green run of nothing, which is why the
 # count is derived from the table rather than written down.
-t_plan $(( NROWS + 123 ))
+t_plan $(( NROWS + 128 ))
 
 SAVED=$( t_tmpdir )
 AUTO_ROWS=""
@@ -1173,6 +1206,18 @@ t_is "$( ls "${SAVED}/probes-ping.fence" 2>/dev/null )" "" \
     "a host that answered ping was never handed to the fence driver"
 t_unlike "$( cat "${SAVED}/claim-by-peer.mock" )" 'adapter_guest_register' \
     "a guest another peer already claims is not registered here"
+t_like "$( cat "${SAVED}/hosted-by-peer.out" )" \
+    'charlie HOSTS it \(running=1\) without a placement claim' \
+    "a guest a living peer hosts without claiming it is named as hosted, with the peer (#4)"
+t_unlike "$( cat "${SAVED}/hosted-by-peer.mock" )" 'adapter_guest_register' \
+    "and it is not registered here: two writers on one guest is what #4 is about"
+t_unlike "$( cat "${SAVED}/hosted-by-peer-forced.mock" )" 'adapter_guest_register' \
+    "and --force=lineage does not boot the stale copy next to the live one"
+t_like "$( cat "${SAVED}/hosted-held-by-peer.out" )" 'lineage proceed' \
+    "a HELD registration on a peer is the home's own shape for a guest it gave up, not hosting"
+t_like "$( cat "${SAVED}/host-cannot-report.out" )" \
+    'living peer\(s\) charlie could not say what they host' \
+    "a living peer that answers placement but not the hosted question stops the promotion, named"
 t_like "$( cat "${SAVED}/peer-cannot-report.out" )" \
     'living peer\(s\) charlie answered ssh but could not state their placement' \
     "a living peer that cannot say what it holds stops the promotion, and is named"
