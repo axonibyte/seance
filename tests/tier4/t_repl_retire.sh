@@ -75,7 +75,6 @@ chmod 0755 "${SHIM}/logger"
 PATH="${SHIM}:${PATH}"; export PATH
 
 seance_ssh() { sh -c "$2"; }
-REPL_PROBE_UP=" bravo "
 
 CONF="${WORK}/seance.conf"
 cat > "${CONF}" <<'EOF2'
@@ -92,7 +91,7 @@ conf_load "${CONF}" || { t_plan 1; t_not_ok "the fixture configuration loads"; t
 GUESTS="${WORK}/names"
 printf 'web01\n' > "${GUESTS}"
 
-t_plan 13
+t_plan 14
 
 # ---------------------------------------------------------------------------
 # the enumeration
@@ -107,6 +106,10 @@ t_is "$( repl_remote_children bravo-mgmt.example.net standby0/_retired/alpha )" 
 # ---------------------------------------------------------------------------
 # the dry run names, the real run renames
 # ---------------------------------------------------------------------------
+# repl_retire_orphans itself is exercised with the peer in the live cache,
+# the way the tick calls it (the tick's own dry run never reaches this far:
+# t_repl_probe.sh pins that a dry run touches no peer).
+REPL_PROBE_UP=" bravo "
 : > "${ZFSLOG}"
 OUT=$( repl_retire_orphans alpha "${GUESTS}" 20260101T000000Z 1 )
 t_like "${OUT}" "^would retire bravo:standby0/alpha/gone01-data \(guest gone01 is not on this node\)$" \
@@ -116,7 +119,12 @@ t_unlike "${OUT}" "seance-sys" "nor is the configuration mirror"
 t_unlike "${OUT}" "nameless" "nor a replica that records no guest: that is verify's to name, not this one's to move"
 t_unlike "$( cat "${ZFSLOG}" )" "^rename" "and a dry run renames nothing"
 
-: > "${ZFSLOG}"; : > "${WORLD_DIR}/logger.log"
+# the real run visits only peers the tick already reached: with the cache
+# empty it touches nobody, with the peer in it it retires
+: > "${ZFSLOG}"; REPL_PROBE_UP=""
+OUT=$( repl_retire_orphans alpha "${GUESTS}" 20260101T000000Z 0 )
+t_is "${OUT}" "" "a real run with no peer reached this tick retires nothing and asks nobody"
+: > "${ZFSLOG}"; : > "${WORLD_DIR}/logger.log"; REPL_PROBE_UP=" bravo "
 OUT=$( repl_retire_orphans alpha "${GUESTS}" 20260101T000000Z 0 )
 t_like "${OUT}" "^retired bravo:standby0/alpha/gone01-data -> standby0/_retired/alpha/gone01-data-20260101T000000Z$" \
     "the real run retires it under _retired/<home>/<name>-<ts>, which no node key can collide with"

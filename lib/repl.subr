@@ -2130,8 +2130,15 @@ repl_tick()
     # Only on a walk of everything: a filtered tick knows nothing about the
     # guests it did not visit.
     if [ -z "${_gf}" ] && [ -z "${_pf}" ]; then
-        awk -F "${REPL_TAB}" 'NF > 0 { print $1 }' "${_tmp}/guests" > "${_tmp}/names"
-        repl_retire_orphans "${_home}" "${_tmp}/names" "${_ts}" "${_dry}"
+        if [ "${_dry}" -eq 1 ]; then
+            # A dry run reaches for no peer (t_repl_probe pins that), so it
+            # cannot see the peers' trees; say so rather than print a quiet
+            # nothing. verify names orphans by dataset, from the standby side.
+            printf 'orphan check: not in a dry run (it visits only peers the tick reached); seance verify on the standby nodes names orphans\n'
+        else
+            awk -F "${REPL_TAB}" 'NF > 0 { print $1 }' "${_tmp}/guests" > "${_tmp}/names"
+            repl_retire_orphans "${_home}" "${_tmp}/names" "${_ts}" 0
+        fi
     fi
 
     if [ "${_syspairs}" -gt 0 ] || [ "${_sysfailed}" -gt 0 ]; then
