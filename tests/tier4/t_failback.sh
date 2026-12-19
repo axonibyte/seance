@@ -454,7 +454,7 @@ failback()
     FB_RC=$?
 }
 
-t_plan 70
+t_plan 76
 
 # ---------------------------------------------------------------------------
 # THE REFUSAL
@@ -542,6 +542,26 @@ mount ${ORIGIN_DS}" \
 # --- the configuration came home too (D-82) ---------------------------------
 t_like "$( cat "${FB_OUT}" )" '^  restored arc01 configuration from bravo' \
     "the interim's copy of the guest's configuration is restored on the way home"
+# --- and its database is brought current BEFORE the guest starts (#12) ------
+t_like "$( cat "${FB_OUT}" )" "^  per-guest database schema is current for this node's platform" \
+    "the schema check is reported on the way home"
+t_is "$( awk '/adapter_guest_schema_migrate arc01|adapter_guest_start arc01/ { print $1 }' "${SEANCE_MOCK_LOG}" | tr '\n' ' ' )" \
+    "adapter_guest_schema_migrate adapter_guest_start " \
+    "and the migration runs BEFORE the start, after the configuration came home"
+
+# A guest whose database the platform's migration cannot bring current is NOT
+# started: it would boot without the rows the platform cannot read.
+world 1441792 bravo
+printf 'adapter_guest_schema_migrate arc01\tfail\n' >> "${SEANCE_MOCK_SCRIPT}"
+printf 'adapter_guest_schema_check arc01\tok\tbhyvenic.nic_vlan_untagged\\nbhyvenic.nic_vlan_tagged\n' >> "${SEANCE_MOCK_SCRIPT}"
+failback 1
+t_is "${FB_RC}" "1" "a guest whose schema stays behind fails the failback"
+t_like "$( cat "${FB_OUT}" )" "^failback: FAIL \(arc01 per-guest database is behind this node's platform schema .*bhyvenic.nic_vlan_untagged bhyvenic.nic_vlan_tagged" \
+    "and the verdict names the missing columns"
+t_unlike "$( cat "${SEANCE_MOCK_LOG}" )" 'adapter_guest_start' \
+    "and it is not started: no NIC is not a configuration"
+t_like "$( cat "${FB_OUT}" )" '^  not started: it would boot without the rows the platform cannot read' \
+    "and says why in one line"
 t_like "$( cat "${WORLD_DIR}/mounts.log" )" "^mount-ro standby0/bravo/seance-sys\$" \
     "the mirror is mounted READ-ONLY: this node is reading another node's record"
 t_like "$( cat "${WORLD_DIR}/mounts.log" )" '^inherit mountpoint standby0/bravo/seance-sys$' \

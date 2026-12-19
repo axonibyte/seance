@@ -206,7 +206,7 @@ Verbs:
                      or notifies. Bounded: devd waits for it.
   failback <guest> [--discard-origin-writes]
                      bring a guest home; run this on the guest's home node
-  failback-assist <guest> <stop|start|snapshot|unregister|release>
+  failback-assist <guest> <stop|start|snapshot|unregister|release|migrate-schema>
                      internal: the interim host's half of a failback
   gate [--check] [--release <guest>]
                      the resurrection gate: withhold any guest a living peer
@@ -549,7 +549,7 @@ seance_failback()
 seance_failback_assist()
 {
     [ $# -eq 2 ] ||
-        seance_die 2 "failback-assist: usage: seance failback-assist <guest> <stop|start|snapshot|unregister|release>"
+        seance_die 2 "failback-assist: usage: seance failback-assist <guest> <stop|start|snapshot|unregister|release|migrate-schema>"
 
     seance_load_conf
     seance_adapter_init

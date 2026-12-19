@@ -440,6 +440,30 @@ adapter_guest_register()
     return 0
 }
 
+# contract: adapter_guest_schema_check(name) -> "<table>.<column>" per missing column [list: may be empty]
+adapter_guest_schema_check()
+{
+    local _rc
+    _mock_log adapter_guest_schema_check "$@"
+    _mock_scripted adapter_guest_schema_check "$@"
+    _rc=$?
+    [ "${_rc}" -ne 100 ] && return "${_rc}"
+    _mock_name_ok "${1:-}" || return 2
+    return 0
+}
+
+# contract: adapter_guest_schema_migrate(name) -> nothing [no output]
+adapter_guest_schema_migrate()
+{
+    local _rc
+    _mock_log adapter_guest_schema_migrate "$@"
+    _mock_scripted adapter_guest_schema_migrate "$@"
+    _rc=$?
+    [ "${_rc}" -ne 100 ] && return "${_rc}"
+    _mock_name_ok "${1:-}" || return 2
+    return 0
+}
+
 # contract: adapter_guest_unregister(name) -> nothing [no output]
 adapter_guest_unregister()
 {

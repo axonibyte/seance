@@ -962,7 +962,7 @@ verify_devd()
 verify_report()
 {
     local _home _conf _lsha _now _skew _peer _addr _tmp _selfroot
-    local _psha _pdate _delta _sroot _root _line _ds _mp _cm _guest _names
+    local _psha _pdate _delta _sroot _root _line _ds _mp _cm _guest _names _n_schema _missing
 
     if ! conf_check > /dev/null; then
         conf_check
@@ -1012,6 +1012,22 @@ verify_report()
                 break
             fi
         done
+
+        # Every guest's per-guest database against this node's CBSD (#12): a
+        # sysdir that arrived from elsewhere can be behind the schema, and CBSD
+        # then starts the guest with no NIC and says nothing useful.
+        _n_schema=0
+        for _guest in ${_names}; do
+            _missing=$( adapter_guest_schema_check "${_guest}" 2>/dev/null < /dev/null )
+            case $? in
+                1) verify_warn "guest: ${_guest} per-guest database is BEHIND this node's platform schema" \
+                       "(missing: $( printf '%s' "${_missing}" | tr '\n' ' ')). The platform will start it" \
+                       "without the rows it cannot read (a NIC table, for instance). Migrate:" \
+                       "seance failback-assist ${_guest} migrate-schema." ;;
+                0) _n_schema=$(( _n_schema + 1 )) ;;
+            esac
+        done
+        [ "${_n_schema}" -gt 0 ] && verify_pass "guest: ${_n_schema} guest database(s) match this node's platform schema"
     fi
 
     # WHERE THIS NODE KEEPS OTHER NODES' REPLICAS -- its OWN standby root, and

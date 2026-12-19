@@ -26,6 +26,9 @@
 #                                 claim (#4), or holds a held registration of it
 #              hostmute=<-|charlie> a living peer that answers placement but
 #                                 not `placement --hosted`
+#              schema=<current|behind|stuck>
+#                                 the guest's database against this node's
+#                                 CBSD after registration (#12)
 #              kernel=<same|differs>
 #              guest=<web01|db01> web01 is a jail, db01 a bhyve VM
 #              data=<none|zero|relative|jailshape|travels>
@@ -119,6 +122,8 @@ hosted-by-peer	hosts=charlie	-	stand-down	fence:mock	-	0
 hosted-by-peer-forced	hosts=charlie	all	stand-down	fence:mock	-	0
 hosted-held-by-peer	hosts=charlie:held	-	proceed	fence:mock	-	0
 host-cannot-report	hostmute=charlie	-	abort	fence:mock	-	1
+schema-behind	schema=behind	-	proceed	fence:mock	-	0
+schema-stuck	schema=stuck	-	abort	fence:mock	-	1
 peer-cannot-report	peermute=charlie	-	abort	fence:mock	-	1
 peer-cannot-report-forced	peermute=charlie	all	abort	fence:mock	-	1
 kernel-differs	kernel=differs	-	force-only	fence:mock	-	1

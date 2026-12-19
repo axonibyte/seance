@@ -543,6 +543,7 @@ world_build()
     _claim=-
     _hosts=-
     _hostmute=-
+    _schema=current
     _peermute=-
     _kernel=same
     _guest=web01
@@ -576,6 +577,7 @@ world_build()
             claim)   _claim=${_v} ;;
             hosts)   _hosts=${_v} ;;
             hostmute) _hostmute=${_v} ;;
+            schema)  _schema=${_v} ;;
             peermute) _peermute=${_v} ;;
             kernel)  _kernel=${_v} ;;
             guest)   _guest=${_v} ;;
@@ -815,6 +817,17 @@ pool0/bravo/standby/alpha/${REPL_SYS_GUEST}"
             printf 'hosted\t%s\t1\t0\n' "${_guest}" \
                 > "${ROWDIR}/hosted.${_hosts}-mgmt.example.net" ;;
     esac
+    # schema=<current|behind|stuck>: the guest's local.sqlite against this
+    # node's CBSD after registration (#12). behind = the platform migration
+    # brings it current; stuck = it does not, and the guest must not start.
+    case "${_schema}" in
+        current) ;;
+        behind)
+            printf 'adapter_guest_schema_migrate %s\tok\n' "${_guest}" >> "${SEANCE_MOCK_SCRIPT}" ;;
+        stuck)
+            printf 'adapter_guest_schema_migrate %s\tfail\n' "${_guest}" >> "${SEANCE_MOCK_SCRIPT}"
+            printf 'adapter_guest_schema_check %s\tok\tbhyvenic.nic_vlan_untagged\n' "${_guest}" >> "${SEANCE_MOCK_SCRIPT}" ;;
+    esac
     if [ "${_hostmute}" != "-" ]; then
         WORLD_HOSTED_MUTE="${_hostmute}-mgmt.example.net"
     else
@@ -1046,7 +1059,7 @@ fi
 # One assertion per row, plus the twenty-five named assertions below. A table
 # with no rows would have produced a green run of nothing, which is why the
 # count is derived from the table rather than written down.
-t_plan $(( NROWS + 128 ))
+t_plan $(( NROWS + 131 ))
 
 SAVED=$( t_tmpdir )
 AUTO_ROWS=""
@@ -1215,6 +1228,14 @@ t_unlike "$( cat "${SAVED}/hosted-by-peer-forced.mock" )" 'adapter_guest_registe
     "and --force=lineage does not boot the stale copy next to the live one"
 t_like "$( cat "${SAVED}/hosted-held-by-peer.out" )" 'lineage proceed' \
     "a HELD registration on a peer is the home's own shape for a guest it gave up, not hosting"
+t_is "$( awk '/adapter_guest_schema_migrate web01|adapter_guest_start web01/ { print $1 }' "${SAVED}/happy.mock" | tr '\n' ' ' )" \
+    "adapter_guest_schema_migrate adapter_guest_start " \
+    "the promoted guest's database is migrated to this node's schema BEFORE it is started (#12)"
+t_like "$( cat "${SAVED}/schema-stuck.out" )" \
+    "web01: its per-guest database is behind this node's platform schema and the platform's migration did not bring it current \(bhyvenic.nic_vlan_untagged" \
+    "a guest whose schema cannot be brought current is refused with the missing columns named"
+t_unlike "$( cat "${SAVED}/schema-stuck.mock" )" 'adapter_guest_start' \
+    "and it is not started: it would boot without the rows the platform cannot read"
 t_like "$( cat "${SAVED}/host-cannot-report.out" )" \
     'living peer\(s\) charlie could not say what they host' \
     "a living peer that answers placement but not the hosted question stops the promotion, named"

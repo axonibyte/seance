@@ -55,7 +55,7 @@ FAILBACK_TMPDIR=""
 # The interim's half: `seance failback-assist`
 # ---------------------------------------------------------------------------
 
-# failback_assist <guest> <stop|start|snapshot|unregister|release>
+# failback_assist <guest> <stop|start|snapshot|unregister|release|migrate-schema>
 #
 # Records are printed as "assist<TAB>...", and the last line is the verdict, so
 # that the caller can select the data from the verdict without either of them
@@ -68,7 +68,7 @@ failback_assist()
     _op=${2:-}
 
     if [ -z "${_guest}" ] || [ -z "${_op}" ]; then
-        printf 'failback-assist: FAIL (usage: failback-assist <guest> <stop|start|snapshot|unregister|release>)\n'
+        printf 'failback-assist: FAIL (usage: failback-assist <guest> <stop|start|snapshot|unregister|release|migrate-schema>)\n'
         return 2
     fi
 
@@ -137,6 +137,18 @@ failback_assist()
             printf 'assist\tsnapshot\t%s\t%s\n' "${_root}" "${_short}"
             printf 'failback-assist: snapshotted %s@%s\n' "${_root}" "${_short}"
             return 0
+            ;;
+
+        migrate-schema)
+            # The remedy verify names (#12): bring this guest's local.sqlite
+            # current with this node's CBSD, the platform's own way.
+            adapter_guest_schema_migrate "${_guest}"
+            case $? in
+                0) printf 'failback-assist: %s database schema is current\n' "${_guest}"; return 0 ;;
+                1) printf 'failback-assist: FAIL (%s is still behind: %s)\n' "${_guest}" \
+                       "$( adapter_guest_schema_check "${_guest}" 2>/dev/null | tr '\n' ' ' )"; return 1 ;;
+                *) printf 'failback-assist: FAIL (%s schema cannot be checked here)\n' "${_guest}"; return 2 ;;
+            esac
             ;;
 
         unregister)
@@ -862,6 +874,21 @@ failback_run()
             printf '        this node is using the copy it had before it died\n'
         fi
     fi
+
+    # --- 4b. its database must match this node's CBSD (#12) ----------------
+    # The configuration that just came home may predate this node's schema
+    # migration (the interim's copy, or this node's own from before an
+    # upgrade). CBSD would start it with no NIC. Migrate the platform's way
+    # first; a guest that cannot be brought current is not started.
+    adapter_guest_schema_migrate "${_guest}"
+    case $? in
+        0) printf '  per-guest database schema is current for this node'"'"'s platform\n' ;;
+        1) printf 'failback: FAIL (%s per-guest database is behind this node'"'"'s platform schema and the platform migration did not bring it current: %s)\n' \
+               "${_guest}" "$( adapter_guest_schema_check "${_guest}" 2>/dev/null | tr '\n' ' ' )"
+           printf '  not started: it would boot without the rows the platform cannot read\n'
+           return 1 ;;
+        *) printf '  NOTE: per-guest database schema could not be checked; starting anyway\n' ;;
+    esac
 
     # --- 5. release and start it here --------------------------------------
     printf '  undo: seance gate (it re-holds a guest a peer still claims)\n'

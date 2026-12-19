@@ -1402,6 +1402,117 @@ adapter_guest_sysdir()
     printf '%s/%s\n' "${ADAPTER_JAILSYSDIR}" "${_name}"
 }
 
+# ---------------------------------------------------------------------------
+# Guests: the per-guest database's schema (#12)
+# ---------------------------------------------------------------------------
+#
+# Every guest carries ${jailsysdir}/<n>/local.sqlite, and CBSD's start path
+# SELECTs named columns out of it (bhyve.subr compile_nic_args: the bhyvenic
+# table by column name). CBSD grows those tables between releases and
+# migrates every REGISTERED guest's file with its upgrade/pre-patch-* scripts
+# at `initenv` time. A sysdir that arrives from elsewhere -- a replica, a
+# failback, a copy from a standby -- can predate that migration, and then
+# the SELECT fails, the loop sees no NIC rows, and `bstart` boots the guest
+# with no network and says "No such nic for VMs" as if that were a
+# configuration. Seen on the fleet after a drill: one guest, one day, no NIC.
+#
+# So seance checks a guest's schema against the platform's own definitions
+# (share/local-<table>.schema: one `column="type"` line per column) and
+# brings it current the platform's own way (the pre-patch series, which is
+# idempotent and keyed on pragma_table_info) BEFORE the guest is started.
+
+# _adapter_schema_missing <sqlite-file> <schema-dir> <sqlcli>
+#
+# "<table>.<column>" per column the platform defines for a table the file has
+# and the file lacks. The pure core: paths in, lines out, rc 0 current,
+# rc 1 behind, rc 2 cannot tell (no file, no tool, no schema directory).
+_adapter_schema_missing()
+{
+    local _db _sdir _sql _tables _t _have _want _c _rc
+
+    _db=${1:-}
+    _sdir=${2:-}
+    _sql=${3:-}
+    [ -r "${_db}" ] || return 2
+    [ -d "${_sdir}" ] || return 2
+    [ -x "${_sql}" ] || return 2
+
+    _tables=$( "${_sql}" "${_db}" "SELECT name FROM sqlite_master WHERE type='table'" 2>/dev/null ) || return 2
+    _rc=0
+    for _t in ${_tables}; do
+        [ -r "${_sdir}/local-${_t}.schema" ] || continue
+        _have=$( "${_sql}" "${_db}" "SELECT name FROM pragma_table_info('${_t}')" 2>/dev/null ) || return 2
+        # the schema file is shell: `name="type ..."` per column; anything
+        # else there (MYTABLE, CONSTRAINT, INITDB, comments, sourcing) is not a
+        # column
+        _want=$( awk -F= '/^[a-z][a-z0-9_]*=/ { print $1 }' "${_sdir}/local-${_t}.schema" |
+            grep -v -e '^CONSTRAINT$' -e '^INITDB$' -e '^MYTABLE$' -e '^MYCOL$' )
+        for _c in ${_want}; do
+            printf '%s\n' "${_have}" | awk -v c="${_c}" '$1 == c { f = 1 } END { exit !f }' && continue
+            printf '%s.%s\n' "${_t}" "${_c}"
+            _rc=1
+        done
+    done
+    return "${_rc}"
+}
+
+# contract: adapter_guest_schema_check(name) -> "<table>.<column>" per missing column [list: may be empty]
+#
+# rc 0 the guest's local.sqlite has every column the running CBSD defines for
+# its tables; rc 1 it is behind, and the missing columns are on stdout; rc 2
+# it cannot be told (no local.sqlite -- a jail may have none -- no sqlcli, no
+# schema directory).
+adapter_guest_schema_check()
+{
+    local _name _dir
+
+    _adapter_ready || return 2
+    _name=${1:-}
+    if ! _adapter_name_ok "${_name}"; then
+        _adapter_diag "adapter_guest_schema_check: not a usable guest name: [${_name}]"
+        return 2
+    fi
+    _dir=$( adapter_guest_sysdir "${_name}" ) || return 2
+    _adapter_schema_missing "${_dir}/local.sqlite" "${ADAPTER_DISTDIR}/share" \
+        "${ADAPTER_DISTDIR}/misc/sqlcli"
+}
+
+# contract: adapter_guest_schema_migrate(name) -> nothing [no output]
+#
+# Bring the guest's local.sqlite current THE PLATFORM'S WAY: run every
+# upgrade/pre-patch-* script the distribution ships, as `cbsd initenv` does
+# (sudoexec/initenv phase pre), with the environment they expect. They are
+# idempotent and keyed on pragma_table_info, so running them all is the
+# migration and not a guess at it; they walk every registered guest, so the
+# guest MUST be registered first. Then the check is run again.
+#
+# rc 0 current afterwards (including: nothing was behind), rc 1 still behind
+# -- the caller must not start a guest in that state -- rc 2 cannot tell.
+adapter_guest_schema_migrate()
+{
+    local _name _rc _p _wd
+
+    _adapter_ready || return 2
+    _name=${1:-}
+    if ! _adapter_name_ok "${_name}"; then
+        _adapter_diag "adapter_guest_schema_migrate: not a usable guest name: [${_name}]"
+        return 2
+    fi
+
+    adapter_guest_schema_check "${_name}" > /dev/null
+    _rc=$?
+    [ "${_rc}" -eq 1 ] || return "${_rc}"
+
+    _wd=${ADAPTER_WORKDIR}
+    for _p in "${ADAPTER_DISTDIR}"/upgrade/pre-patch-*; do
+        [ -x "${_p}" ] || continue
+        env CIX_DISTDIR="${ADAPTER_DISTDIR}" workdir="${_wd}" "${_p}" > /dev/null 2>&1 ||
+            _adapter_diag "adapter_guest_schema_migrate: ${_p##*/} exited $? (continuing: the series is idempotent)"
+    done
+
+    adapter_guest_schema_check "${_name}" > /dev/null
+}
+
 # contract: adapter_guest_mountpoint(name,type) -> path [promises output]
 #
 # Where this platform's creation scripts put a guest of this TYPE -- the

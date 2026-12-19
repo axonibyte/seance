@@ -2493,6 +2493,23 @@ promote_guest_promote()
     fi
     promote_note "registered ${_guest} from ${_rcfile}"
 
+    # --- its database must match THIS node's CBSD (#12) --------------------
+    # The sysdir came from somewhere else and may predate this node's schema
+    # migration; CBSD then starts the guest with no NIC and calls that a
+    # configuration. Migrate the platform's own way, and refuse to start a
+    # guest that cannot be brought current.
+    adapter_guest_schema_migrate "${_guest}"
+    case $? in
+        0) promote_note "${_guest}: per-guest database schema is current for this node's platform" ;;
+        1) seance_log err "promote ${_guest}: its per-guest database is behind this node's platform schema" \
+               "and the platform's migration did not bring it current" \
+               "($( adapter_guest_schema_check "${_guest}" 2>/dev/null | tr '\n' ' ')). Not starting" \
+               "it: it would boot without the rows CBSD cannot read. Undo lines above."
+           return 1 ;;
+        *) promote_note "${_guest}: per-guest database schema could not be checked" \
+               "(no per-guest database, or the platform's tools are not where expected); starting anyway" ;;
+    esac
+
     # THE PLATFORM'S OWN ANSWER, NOW THAT IT HAS ONE, and it is asked about the
     # PATH rather than about the type (D-181).
     #

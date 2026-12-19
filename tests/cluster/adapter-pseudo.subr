@@ -497,6 +497,24 @@ adapter_guest_sysdir()
     printf '%s\n' "${_d}"
 }
 
+# contract: adapter_guest_schema_check(name) -> "<table>.<column>" per missing column [list: may be empty]
+#
+# The pseudo-cluster's guests are plain jails with no per-guest database, so
+# there is no schema to be behind: the answer is "cannot tell" (rc 2), which
+# every caller treats as a note and never as a refusal.
+adapter_guest_schema_check()
+{
+    pseudo_name_ok "${1:-}" || { pseudo_diag "bad guest name: ${1:-}"; return 2; }
+    return 2
+}
+
+# contract: adapter_guest_schema_migrate(name) -> nothing [no output]
+adapter_guest_schema_migrate()
+{
+    pseudo_name_ok "${1:-}" || { pseudo_diag "bad guest name: ${1:-}"; return 2; }
+    return 2
+}
+
 # contract: adapter_guest_register(name,rcfile) -> nothing [no output]
 #
 # Make a replicated guest startable here, from the configuration that travelled
