@@ -131,6 +131,8 @@ readonly SEANCE_ROOT
 . "${SEANCE_ROOT}/lib/gate.subr"
 # shellcheck source=../lib/hold.subr
 . "${SEANCE_ROOT}/lib/hold.subr"
+# shellcheck source=../lib/evacuate.subr
+. "${SEANCE_ROOT}/lib/evacuate.subr"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../lib/promote.subr
 . "${SEANCE_ROOT}/lib/promote.subr"
@@ -194,10 +196,15 @@ Verbs:
                      render the configuration seance expects and diff it
                      against reality; never writes anything
   promote <deadnode> [--auto] [--force[=<rung>,...]] [--guest <g>]
+          [--evacuation] [--locked]
                      walk the succession ladder for a dead node's estate.
-                     Forceable rungs: quorum, fence, lineage, kernel.
+                     Forceable rungs: hold, quorum, fence, lineage, kernel
+                     (a bare --force is all of them except hold).
                      --auto is the devd path: rungs 1-4 must all be green,
                      and --force may not be combined with it.
+                     --evacuation is internal to "seance evacuate": the home
+                     is alive and has stopped and held --guest, so rungs 1-4
+                     are satisfied by asking it, not skipped
                      One ladder per dead node per host: a promotion runs under
                      lockf(1) and a second one exits 75 saying who holds it,
                      --force included. --locked is internal: it is how the
@@ -226,6 +233,14 @@ Verbs:
   release-node <node> [--ttl <seconds>] [--reason <text>] [--operator <who>]
             [--local]
                      lift the hold on every node
+  evacuate [--guest <g>] [--to <peer>] [--dry-run] [--ttl <seconds>]
+                     a PLANNED move, run on the home while it is alive: hold,
+                     stop and replicate each guest, have the heir promote it
+                     with the home as the witness (no rung is forced), then
+                     put this node under a hold for the reboot that follows.
+                     Refuses unless verify is clean here and on the target
+                     and the target's replica is fresh. failback brings the
+                     guests home afterwards
   config [--check] [--file <path>]
                      print the effective configuration; --check validates it
                      and prints one line per problem
@@ -389,7 +404,7 @@ seance_verify()
     verify_report
 }
 
-# seance_promote <deadnode> [--auto] [--force[=rung,...]] [--guest <g>]
+# seance_promote <deadnode> [--auto] [--force[=rung,...]] [--guest <g>] [--evacuation] [--locked]
 #                [--locked]
 #
 # The succession ladder (lib/promote.subr). --force names the rungs it skips
@@ -410,11 +425,13 @@ seance_promote()
     _locked=0
     PROMOTE_FORCE=""
     PROMOTE_AUTO=0
+    PROMOTE_EVACUATION=0
 
     while [ $# -gt 0 ]; do
         case "$1" in
             --auto) PROMOTE_AUTO=1 ;;
             --locked) _locked=1 ;;
+            --evacuation) PROMOTE_EVACUATION=1 ;;
             --force)
                 promote_parse_force "" || exit 2
                 _forced=1
@@ -440,6 +457,11 @@ seance_promote()
     done
 
     [ -n "${_dead}" ] || seance_die 2 "promote: which node died? usage: seance promote <node>"
+    if [ "${PROMOTE_EVACUATION}" -eq 1 ]; then
+        [ "${_forced}" -eq 0 ] || seance_die 2 "promote: --evacuation takes no --force: a planned move is not a rung that could not answer"
+        [ "${PROMOTE_AUTO}" -eq 0 ] || seance_die 2 "promote: --evacuation is typed by seance evacuate, never fired by devd"
+        [ -n "${_guest}" ] || seance_die 2 "promote: --evacuation moves one guest: name it with --guest"
+    fi
     [ "${_forced}" -eq 1 ] || PROMOTE_FORCE=""
 
     # Refused here as well as inside promote_run: this is the usage error an
@@ -684,6 +706,33 @@ seance_hold_node()
         seance_log notice "hold-node: ${_node} is under a planned hold by ${_who} for ${_ttl}s${_reason:+ (${_reason})}; release with: seance release-node ${_node}"
     fi
     return "${_rc}"
+}
+
+# seance_evacuate [--guest <g>] [--to <peer>] [--dry-run] [--ttl <seconds>]
+seance_evacuate()
+{
+    local _guest _to _dry _ttl
+
+    _guest=""; _to=""; _dry=0; _ttl=${EVACUATE_HOLD_TTL}
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --guest)   shift; _guest=${1:-} ;;
+            --guest=*) _guest=${1#--guest=} ;;
+            --to)      shift; _to=${1:-} ;;
+            --to=*)    _to=${1#--to=} ;;
+            --dry-run) _dry=1 ;;
+            --ttl)     shift; _ttl=${1:-} ;;
+            *) seance_die 2 "evacuate: unknown argument: $1" ;;
+        esac
+        shift
+    done
+    case "${_ttl}" in ''|*[!0123456789]*) seance_die 2 "evacuate: --ttl wants whole seconds, got [${_ttl}]" ;; esac
+
+    seance_load_conf
+    seance_adapter_init
+    seance_tmp_init
+
+    evacuate_run "${_guest}" "${_to}" "${_dry}" "${_ttl}"
 }
 
 # seance_setup [--non-interactive] [--set key=value]... [--out <file>]
@@ -956,6 +1005,10 @@ case "${_verb}" in
         ;;
     release-node)
         seance_hold_node clear "$@"
+        exit $?
+        ;;
+    evacuate)
+        seance_evacuate "$@"
         exit $?
         ;;
     config)

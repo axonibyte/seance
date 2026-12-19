@@ -1,0 +1,242 @@
+# shellcheck shell=sh
+# shellcheck disable=SC3043
+#   'local' is not in POSIX sh but is implemented by FreeBSD /bin/sh (sh(1),
+#   "local"); seance targets FreeBSD sh and nothing else (handoff §5).
+#
+# seance -- the planned move (#6).
+#
+# `seance evacuate [--guest G] [--to <peer>] [--dry-run]` runs ON THE HOME,
+# while it is alive, and moves its guests to heirs the way the dead-node
+# ladder would have -- except that every rung about a corpse is answered by
+# the home itself, out loud, rather than skipped. Then it declares the hold
+# (`hold-node`) so that the reboot the operator is about to do is not read as
+# a death by anyone. `failback` brings the guests home afterwards, as it
+# always has.
+#
+# Per guest, in this order, each step printed and undoable:
+#
+#   1. hold it here (the gate and repl stop treating it as this node's to run)
+#   2. stop it here (gracefully, through the adapter)
+#   3. one final replication tick for it to the target, now, and wait
+#   4. on the target: promote <home> --guest G --evacuation -- the target asks
+#      this node whether G is held and stopped and proceeds on that answer
+#   5. record the move in succession.log with evidence planned:<operator>
+#
+# A failure after step 2 is ROLLED BACK HERE: the home is alive, so the
+# guest is released and started again where it was, and the verdict says so.
+# A guest that was never stopped needs no rollback.
+#
+# Refusals, before anything is touched: verify not clean here (FAILs), the
+# target not an heir of this guest, not reachable, or not clean; the target's
+# replica of the guest already past staleness_max (one `repl --now` fixes
+# that and is named); a guest already held here (it is somewhere else).
+
+EVACUATE_TAB=$( printf '\t.' )
+EVACUATE_TAB=${EVACUATE_TAB%.}
+EVACUATE_HOLD_TTL=7200
+
+evacuate_say() { printf '%s\n' "$*"; }
+
+# evacuate_target <guest> <home> <wanted|''>
+#
+# The heir to move this guest to: --to if given (it must be in the guest's
+# succession), else the first heir that answers ssh. Prints the key; rc 1 if
+# none qualifies, with the reason on stdout as a line starting "evacuate:".
+evacuate_target()
+{
+    local _guest _home _want _peers _p _addr
+
+    _guest=$1; _home=$2; _want=$3
+    _peers=$( repl_peers "${_guest}" "${_home}" ) || { evacuate_say "evacuate: ${_guest} has no heir configured"; return 1; }
+    if [ -n "${_want}" ]; then
+        printf '%s\n' "${_peers}" | grep -qx "${_want}" || {
+            evacuate_say "evacuate: ${_want} is not in ${_guest}'s succession ($( printf '%s' "${_peers}" | tr '\n' ' '))"; return 1; }
+        _peers=${_want}
+    fi
+    for _p in ${_peers}; do
+        _addr=$( seance_peer_addr "${_p}" ) || continue
+        seance_ssh_probe "${_addr}" || continue
+        printf '%s\n' "${_p}"
+        return 0
+    done
+    evacuate_say "evacuate: no heir of ${_guest} answers ssh ($( printf '%s' "${_peers}" | tr '\n' ' '))"
+    return 1
+}
+
+# evacuate_replica_fresh <guest> <target> <now>
+#
+# rc 0 when the lag record for the pair shows a replica inside staleness_max;
+# rc 1 otherwise, with the reason printed.
+evacuate_replica_fresh()
+{
+    local _guest _peer _now _rec _ts _age _max _skew
+
+    _guest=$1; _peer=$2; _now=$3
+    _max=$( conf_effective staleness_max "${_guest}" ) || _max=2700
+    _skew=$( conf_effective skew_tolerance ) || _skew=120
+    if ! _rec=$( repl_lag_read "${_guest}" "${_peer}" ); then
+        evacuate_say "evacuate: ${_guest} has never replicated to ${_peer}; run: seance repl --guest ${_guest} --peer ${_peer} --now"
+        return 1
+    fi
+    _ts=${_rec%% *}
+    [ "${_ts}" != "-" ] || { evacuate_say "evacuate: ${_peer} has acknowledged no snapshot of ${_guest} yet; run: seance repl --guest ${_guest} --peer ${_peer} --now"; return 1; }
+    _age=$( pol_age "${_ts}" "${_now}" "${_skew}" ) || { evacuate_say "evacuate: the replica timestamp for ${_guest}@${_peer} [${_ts}] cannot be read"; return 1; }
+    if ! pol_is_stale "${_age}" "${_max}"; then
+        evacuate_say "evacuate: ${_guest}'s replica on ${_peer} is ${_age}s old, past staleness_max ${_max}s; the final tick would be a large one -- run: seance repl --guest ${_guest} --peer ${_peer} --now, then evacuate again"
+        return 1
+    fi
+    return 0
+}
+
+# evacuate_verify_local  -- this node's own verify, rc as verify_report's.
+# evacuate_final_tick <guest> <target>  -- one synchronous tick of that pair.
+# Both are one-line seams: the tests of verify and repl are their own, and a
+# test of the move stands these in rather than building a fleet.
+evacuate_verify_local() { verify_report; }
+evacuate_final_tick() { repl_tick "$1" "$2" 0 1 0; }
+
+# evacuate_rollback <guest>  -- release and start the guest here again.
+evacuate_rollback()
+{
+    local _guest
+
+    _guest=$1
+    if adapter_guest_release "${_guest}" && adapter_guest_start "${_guest}"; then
+        evacuate_say "  rollback: ${_guest} released and started here again"
+        return 0
+    fi
+    evacuate_say "  ROLLBACK FAILED: ${_guest} is held and stopped here; release it (seance failback-assist ${_guest} release) and start it by hand"
+    return 1
+}
+
+# evacuate_one <guest> <home> <target> <now> <dry>
+#
+# rc 0 moved, 1 refused or failed (rolled back where possible), 2 contract.
+evacuate_one()
+{
+    local _guest _home _target _now _dry _addr _out _held _rc
+
+    _guest=$1; _home=$2; _target=$3; _now=$4; _dry=$5
+
+    _held=$( adapter_guest_held "${_guest}" 2>/dev/null ) || _held=""
+    if [ "${_held}" = "1" ]; then
+        evacuate_say "evacuate: ${_guest} is already held here, so it is hosted elsewhere; nothing to move"
+        return 1
+    fi
+    evacuate_replica_fresh "${_guest}" "${_target}" "${_now}" || return 1
+
+    if [ "${_dry}" -eq 1 ]; then
+        evacuate_say "would move ${_guest} -> ${_target}: hold, stop, final tick, promote --evacuation there"
+        return 0
+    fi
+
+    evacuate_say "  undo: seance failback-assist ${_guest} release"
+    adapter_guest_hold "${_guest}" || { evacuate_say "evacuate: FAIL (${_guest} could not be held here)"; return 1; }
+    evacuate_say "  held ${_guest} here"
+
+    evacuate_say "  undo: seance failback-assist ${_guest} start"
+    if ! adapter_guest_stop "${_guest}"; then
+        evacuate_say "evacuate: FAIL (${_guest} could not be stopped here)"
+        adapter_guest_release "${_guest}" && evacuate_say "  rollback: ${_guest} released here"
+        return 1
+    fi
+    evacuate_say "  stopped ${_guest} here"
+
+    # the final tick: this guest, that peer, now, synchronously
+    if ! _out=$( evacuate_final_tick "${_guest}" "${_target}" 2>&1 ); then
+        evacuate_say "evacuate: FAIL (the final replication tick of ${_guest} to ${_target} failed):"
+        printf '%s\n' "${_out}" | sed -e 's/^/    /'
+        evacuate_rollback "${_guest}"
+        return 1
+    fi
+    evacuate_say "  final tick: $( printf '%s\n' "${_out}" | grep '^repl:' | tail -1 )"
+
+    # the target promotes it, asking this node whether it is held and stopped
+    _addr=$( seance_peer_addr "${_target}" ) || { evacuate_rollback "${_guest}"; return 2; }
+    _out=$( seance_ssh "${_addr}" "${GATE_REMOTE_PROG} promote ${_home} --guest ${_guest} --evacuation" 2>&1 )
+    _rc=$?
+    printf '%s\n' "${_out}" | sed -e "s/^/    ${_target}: /"
+    # the verdict is the last line (D-110): "promote: N of M guest(s) promoted ..."
+    if [ "${_rc}" -ne 0 ] || ! printf '%s\n' "${_out}" | tail -1 | grep -q '^promote: 1 of [0-9]* guest(s) promoted from'; then
+        evacuate_say "evacuate: FAIL (${_target} did not promote ${_guest}; its ladder is above)"
+        evacuate_rollback "${_guest}"
+        return 1
+    fi
+    promote_record "${_guest}" "${_home}" "${_target}" "${_now}" "planned:$( promote_operator )"
+    evacuate_say "  moved ${_guest} -> ${_target} (recorded in succession.log, evidence planned:$( promote_operator ))"
+    return 0
+}
+
+# evacuate_run <guest|''> <to|''> <dry 0|1> <hold-ttl>
+evacuate_run()
+{
+    local _gf _to _dry _ttl _home _now _tmp _names _guest _target _moved _failed _who _rc _vout
+
+    _gf=$1; _to=$2; _dry=$3; _ttl=$4
+    _home=$( seance_self_key ) || { evacuate_say "evacuate: FAIL (this node is not in its own configuration)"; return 2; }
+    _now=$( pol_now ) || { evacuate_say "evacuate: FAIL (this node cannot read its own clock)"; return 2; }
+    _tmp=$( seance_tmpdir ) || return 2
+    _who=$( promote_operator )
+
+    # --- this node must be clean ------------------------------------------
+    if ! _vout=$( evacuate_verify_local 2>&1 ); then
+        evacuate_say "evacuate: REFUSED -- verify reports FAIL on this node; a planned move starts from a clean node:"
+        printf '%s\n' "${_vout}" | grep '^FAIL' | sed -e 's/^/  /'
+        return 1
+    fi
+    evacuate_say "evacuate: verify is clean here ($( printf '%s\n' "${_vout}" | tail -1 ))"
+
+    if [ -n "${_to}" ]; then
+        conf_has "node_${_to}_nodename" || { evacuate_say "evacuate: no node called \"${_to}\" in the configuration"; return 2; }
+        [ "${_to}" != "${_home}" ] || { evacuate_say "evacuate: --to names this node"; return 2; }
+    fi
+
+    adapter_guest_list > "${_tmp}/guests" < /dev/null || { evacuate_say "evacuate: FAIL (this node cannot list its guests)"; return 2; }
+    _names=$( awk -F "${EVACUATE_TAB}" 'NF > 0 { print $1 }' "${_tmp}/guests" )
+    if [ -n "${_gf}" ]; then
+        printf '%s\n' "${_names}" | grep -qx "${_gf}" || { evacuate_say "evacuate: no guest called \"${_gf}\" on this node"; return 2; }
+        _names=${_gf}
+    fi
+    [ -n "${_names}" ] || { evacuate_say "evacuate: nothing to move: this node has no guests"; return 0; }
+
+    # --- the target(s) must be clean too ----------------------------------
+    _moved=0; _failed=0
+    for _guest in ${_names}; do
+        _target=$( evacuate_target "${_guest}" "${_home}" "${_to}" ) || { evacuate_say "${_target}"; _failed=$(( _failed + 1 )); continue; }
+        if ! grep -qx "${_target}" "${_tmp}/clean" 2>/dev/null; then
+            _vout=$( seance_ssh "$( seance_peer_addr "${_target}" )" "${GATE_REMOTE_PROG} verify" 2>&1 )
+            _rc=$?
+            if [ "${_rc}" -ne 0 ]; then
+                evacuate_say "evacuate: ${_target} is not clean (seance verify exited ${_rc} there); not moving ${_guest} onto a node with a FAIL"
+                printf '%s\n' "${_vout}" | grep '^FAIL' | sed -e "s/^/  ${_target}: /"
+                _failed=$(( _failed + 1 )); continue
+            fi
+            printf '%s\n' "${_target}" >> "${_tmp}/clean"
+            evacuate_say "evacuate: verify is clean on ${_target}"
+        fi
+        evacuate_say "evacuate: ${_guest} -> ${_target}"
+        if evacuate_one "${_guest}" "${_home}" "${_target}" "${_now}" "${_dry}"; then
+            _moved=$(( _moved + 1 ))
+        else
+            _failed=$(( _failed + 1 ))
+        fi
+    done
+
+    if [ "${_dry}" -eq 1 ]; then
+        evacuate_say "evacuate: dry run -- ${_moved} guest(s) would move, ${_failed} refused; no hold set"
+        [ "${_failed}" -eq 0 ] && return 0
+        return 1
+    fi
+
+    # --- the hold, so that the reboot that follows is not a death ----------
+    if [ "${_moved}" -gt 0 ] || [ -z "${_names}" ]; then
+        hold_fleet set "${_home}" "${_who}" "${_ttl}" "evacuated by seance" "${_home}" "${_now}" || {
+            evacuate_say "evacuate: WARNING -- the hold did not reach every node (above); reboot only after seance hold-node ${_home} says every node took it"
+            _failed=$(( _failed + 1 ))
+        }
+    fi
+
+    evacuate_say "evacuate: ${_moved} guest(s) moved, ${_failed} failed; ${_home} is under a planned hold for ${_ttl}s. Reboot when ready. Afterwards: seance release-node ${_home}, then seance failback <guest> for each."
+    [ "${_failed}" -eq 0 ] && return 0
+    return 1
+}

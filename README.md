@@ -735,6 +735,7 @@ seance promote alpha --force=fence         # accept a fence that could not confi
 seance promote alpha --force=quorum,lineage
 seance promote alpha --force=hold          # it was under a planned hold, and it is dead after all
 seance promote alpha --force               # every forceable rung except hold, which must be named
+# seance promote alpha --guest web01 --evacuation   is internal to `seance evacuate` (see below)
 seance promote alpha --auto                # what devd runs; no human anywhere
 ```
 
@@ -958,6 +959,43 @@ released would otherwise disable HA for that node forever and silently, and the
 forgotten hold is the likelier failure. `status` and `verify` name an active
 hold on every run; an expired one is reported and then ignored by the ladder,
 and `release-node` clears the record.
+
+### seance evacuate
+
+The **planned** move: empty a node of its guests before a reboot, without
+driving the dead-node ladder with its rungs skipped.
+
+```sh
+seance evacuate --dry-run                 # on the home: what would move where
+seance evacuate                           # every guest to its first reachable heir
+seance evacuate --guest web01 --to charlie
+```
+
+Run it **on the home while it is alive**. For each guest, in order and each
+step printed with its undo line: hold it here (so the gate and `repl` stop
+treating it as this node's to run), stop it gracefully, run one final `repl`
+tick for it to the target and wait, then have the target run
+`promote <home> --guest G --evacuation`. On the target the rungs about a
+corpse — debounce, quorum, death probes, fence — are **answered, not
+skipped**: the target asks this node (`placement --hosted`) and proceeds only
+on the answer that the guest is registered here, held and stopped. No
+`--force` is involved and none is accepted; lineage must be fresh. The move is
+recorded in `succession.log` with evidence `planned:<operator>`.
+
+A failure after the guest was stopped is **rolled back here**: the home is
+alive, so the guest is released and started where it was, and the verdict says
+so.
+
+It refuses before touching anything when: `verify` reports a FAIL on this node
+or on the target; the target is not in the guest's succession or does not
+answer; the target's replica of the guest is already past `staleness_max` (one
+`seance repl --guest G --peer <target> --now` fixes that, and is named); or the
+guest is already held here.
+
+When the moves are done it declares the hold (`hold-node` on every node, 7200
+s by default, `--ttl` to change it) so that the reboot that follows is not read
+as a death by any armed heir. Afterwards: `seance release-node <home>`, then
+`seance failback <guest>` for each guest, as always.
 
 ### seance release-node
 

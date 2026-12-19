@@ -547,6 +547,7 @@ world_build()
     _hostmute=-
     _schema=current
     _hold=-
+    _evac=-
     _peermute=-
     _kernel=same
     _guest=web01
@@ -582,6 +583,7 @@ world_build()
             hostmute) _hostmute=${_v} ;;
             schema)  _schema=${_v} ;;
             hold)    _hold=${_v} ;;
+            evac)    _evac=${_v} ;;
             peermute) _peermute=${_v} ;;
             kernel)  _kernel=${_v} ;;
             guest)   _guest=${_v} ;;
@@ -841,6 +843,21 @@ pool0/bravo/standby/alpha/${REPL_SYS_GUEST}"
         expired) printf '%s %s cal reboot\n' "$(( NOW - 7260 ))" "$(( NOW - 60 ))" > "${SEANCE_STATE_DIR}/hold/alpha" ;;
         garbage) printf 'not a record\n' > "${SEANCE_STATE_DIR}/hold/alpha" ;;
     esac
+    # evac=<held|running|unheld|silent|dead>: the ladder is run with
+    # --evacuation and the HOME (alpha) answers the hosted question this way
+    # (#6). held = stopped and held (the cooperating shape); running/unheld =
+    # not cooperating; silent = answers ssh but not the question; dead = no ssh.
+    PROMOTE_EVACUATION=0
+    case "${_evac}" in
+        -) ;;
+        held)    PROMOTE_EVACUATION=1; WORLD_SSH_ALIVE="${WORLD_SSH_ALIVE} alpha-mgmt.example.net"; printf 'hosted\t%s\t0\t1\n' "${_guest}" > "${ROWDIR}/hosted.alpha-mgmt.example.net" ;;
+        running) PROMOTE_EVACUATION=1; WORLD_SSH_ALIVE="${WORLD_SSH_ALIVE} alpha-mgmt.example.net"; printf 'hosted\t%s\t1\t0\n' "${_guest}" > "${ROWDIR}/hosted.alpha-mgmt.example.net" ;;
+        unheld)  PROMOTE_EVACUATION=1; WORLD_SSH_ALIVE="${WORLD_SSH_ALIVE} alpha-mgmt.example.net"; printf 'hosted\t%s\t0\t0\n' "${_guest}" > "${ROWDIR}/hosted.alpha-mgmt.example.net" ;;
+        silent)  PROMOTE_EVACUATION=1; WORLD_SSH_ALIVE="${WORLD_SSH_ALIVE} alpha-mgmt.example.net"; _hostmute=alpha ;;
+        dead)    PROMOTE_EVACUATION=1 ;;
+    esac
+    W_EVAC_GUEST=${_guest}
+    export WORLD_SSH_ALIVE PROMOTE_EVACUATION W_EVAC_GUEST
     if [ "${_hostmute}" != "-" ]; then
         WORLD_HOSTED_MUTE="${_hostmute}-mgmt.example.net"
     else
@@ -1004,7 +1021,12 @@ row_run()
         *)   promote_parse_force "${_force}" || return 2 ;;
     esac
 
-    promote_run alpha "" > "${ROW_OUT}" 2>&1
+    # a planned move is always of one named guest (the verb enforces --guest)
+    if [ "${PROMOTE_EVACUATION:-0}" -eq 1 ]; then
+        promote_run alpha "${W_EVAC_GUEST}" > "${ROW_OUT}" 2>&1
+    else
+        promote_run alpha "" > "${ROW_OUT}" 2>&1
+    fi
     ROW_EXIT=$?
 
     return 0
@@ -1072,7 +1094,7 @@ fi
 # One assertion per row, plus the twenty-five named assertions below. A table
 # with no rows would have produced a green run of nothing, which is why the
 # count is derived from the table rather than written down.
-t_plan $(( NROWS + 139 ))
+t_plan $(( NROWS + 144 ))
 
 SAVED=$( t_tmpdir )
 AUTO_ROWS=""
@@ -1264,6 +1286,15 @@ t_like "$( cat "${SAVED}/hold-expired.out" )" '^rung 0 hold: pass — hold by ca
     "an expired hold is named and then ignored: a forgotten hold must not disable HA"
 t_like "$( cat "${SAVED}/hold-garbage.out" )" '^rung 0 hold: abort — the hold record for alpha cannot be read' \
     "an unreadable hold record is an abort: it is neither a hold nor no hold"
+t_like "$( cat "${SAVED}/evac-held.out" )" '^rung 3 probes: n/a \(planned\) — alpha answers ssh and reports web01 held and stopped' \
+    "a planned move: the death rungs are answered by the home, not skipped (#6)"
+t_like "$( cat "${SAVED}/evac-held.out" )" 'evidence planned:' "and the evidence says planned, not force"
+t_like "$( cat "${SAVED}/evac-running.out" )" '^rung 1 planned: abort — alpha reports web01 running=1 held=0' \
+    "a home that still runs the guest is not cooperating, and nothing starts a second copy"
+t_like "$( cat "${SAVED}/evac-dead.out" )" '^rung 1 planned: abort — alpha does not answer ssh, so it is not cooperating' \
+    "a home that is dead is not a planned move: the ordinary ladder is named"
+t_like "$( cat "${SAVED}/evac-silent.out" )" '^rung 1 planned: abort — alpha answers ssh but could not say what it hosts' \
+    "a home that answers ssh but not the question is silence, not consent"
 t_like "$( cat "${SAVED}/host-cannot-report.out" )" \
     'living peer\(s\) charlie could not say what they host' \
     "a living peer that answers placement but not the hosted question stops the promotion, named"

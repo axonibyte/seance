@@ -127,6 +127,7 @@ PROMOTE_DISPOSITION=""      # proceed | abort | notify | force-only | deferred
 PROMOTE_STOPPED_RUNG=""     # "<n> <name>" when the ladder stopped
 PROMOTE_REACHABLE=""        # living peer keys, space separated
 PROMOTE_UNHOSTED=""         # living peers that could not say what they host (#4)
+PROMOTE_EVACUATION=0        # a planned move: the home is alive and cooperating (#6)
 PROMOTE_UNREPORTED=""       # living peers that could NOT state their placement
 PROMOTE_KERNEL=""           # same | differs | unknown
 PROMOTE_KERNEL_DETAIL=""
@@ -485,6 +486,81 @@ promote_rung_hold()
             return 1
             ;;
     esac
+}
+
+# ---------------------------------------------------------------------------
+# Rungs 1-4 for a PLANNED move (#6)
+# ---------------------------------------------------------------------------
+
+# promote_rung_planned <selfkey> <guest>
+#
+# `seance evacuate` on the home runs `promote <home> --guest G --evacuation`
+# here, on the target. Debounce, quorum, death probes and the fence are
+# about a node that DIED, and this one has not: it is on the other end of an
+# ssh session, it has stopped the guest and is holding it. So those four
+# rungs are satisfied by one fact, measured live -- the home answers
+# `placement --hosted` and reports the guest registered, HELD and not
+# running -- and not skipped by any --force. A home that does not answer, or
+# answers that the guest is running or unheld, is not cooperating, and the
+# planned path refuses: use the ordinary ladder, which treats it as it is.
+promote_rung_planned()
+{
+    local _self _guest _addr _rec _row _run _held _tmp
+
+    _self=$1
+    _guest=$2
+
+    if [ -z "${_guest}" ]; then
+        promote_rung 1 planned abort "--evacuation names one guest with --guest; it moves one guest at a time"
+        PROMOTE_DISPOSITION=abort
+        return 2
+    fi
+    if ! _addr=$( seance_peer_addr "${PROMOTE_DEAD}" ) || ! seance_ssh_probe "${_addr}"; then
+        promote_rung 1 planned abort \
+            "${PROMOTE_DEAD} does not answer ssh, so it is not cooperating; a planned move needs" \
+            "the home alive. If it is dead: seance promote ${PROMOTE_DEAD} (no --evacuation)"
+        PROMOTE_DISPOSITION=abort
+        return 1
+    fi
+    _tmp=$( seance_tmpdir ) || return 2
+    hosted_remote "${PROMOTE_DEAD}" > "${_tmp}/home-hosted" 2>/dev/null
+    if ! hosted_answered "${_tmp}/home-hosted" "${PROMOTE_DEAD}"; then
+        promote_rung 1 planned abort \
+            "${PROMOTE_DEAD} answers ssh but could not say what it hosts (${GATE_HOSTED_CMD});" \
+            "nothing here can establish that it has stopped ${_guest}"
+        PROMOTE_DISPOSITION=abort
+        return 1
+    fi
+    _row=$( awk -F "${GATE_TAB}" -v p="${PROMOTE_DEAD}" -v g="${_guest}" \
+        '$1 == "host" && $2 == p && $3 == g { print $4 " " $5; exit }' "${_tmp}/home-hosted" )
+    if [ -z "${_row}" ]; then
+        promote_rung 1 planned abort \
+            "${PROMOTE_DEAD} has no guest called ${_guest} registered; there is nothing to move"
+        PROMOTE_DISPOSITION=abort
+        return 1
+    fi
+    _run=${_row%% *}
+    _held=${_row#* }
+    if [ "${_run}" != "0" ] || [ "${_held}" != "1" ]; then
+        promote_rung 1 planned abort \
+            "${PROMOTE_DEAD} reports ${_guest} running=${_run} held=${_held}; a planned move needs" \
+            "it held and stopped there first (seance evacuate does that). Not starting a" \
+            "second copy."
+        PROMOTE_DISPOSITION=abort
+        return 1
+    fi
+
+    promote_rung 1 debounce "n/a (planned)" "a planned move: ${PROMOTE_DEAD} is alive and asked for this"
+    promote_rung 2 quorum "n/a (planned)" "the home itself is the witness; nothing is being decided about a corpse"
+    promote_rung 3 probes "n/a (planned)" "${PROMOTE_DEAD} answers ssh and reports ${_guest} held and stopped -- the opposite of a death"
+    promote_rung 4 fence "n/a (planned)" "nothing to fence: the home is cooperating, and a live host is never fenced"
+    PROMOTE_EVIDENCE="planned:${PROMOTE_OPERATOR}"
+
+    # the living peers, for the claim and hosted checks at rung 5: every
+    # node but this one and the home (the home is handled above)
+    PROMOTE_REACHABLE=$( promote_reachable_peers "${_self}" "${PROMOTE_DEAD}" | tr '\n' ' ' )
+    PROMOTE_REACHABLE=${PROMOTE_REACHABLE% }
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -2798,6 +2874,16 @@ promote_run()
         return 1
     fi
     # --- rung 1 -----------------------------------------------------------
+    if [ "${PROMOTE_EVACUATION}" -eq 1 ]; then
+        promote_rung_planned "${_self}" "${_gf}"
+        _rc=$?
+        if [ "${_rc}" -ne 0 ]; then
+            PROMOTE_STOPPED_RUNG="1 planned"
+            printf 'promote: stopped at rung %s%s%s\n' \
+                "${PROMOTE_STOPPED_RUNG}" "${PROMOTE_SEP}" "${PROMOTE_DISPOSITION}"
+            return "${_rc}"
+        fi
+    else
     if ! promote_rung_debounce; then
         PROMOTE_STOPPED_RUNG="1 debounce"
         PROMOTE_DISPOSITION=${PROMOTE_DISPOSITION:-abort}
@@ -2842,6 +2928,7 @@ promote_run()
         [ "${_rc}" -eq 2 ] && return 2
         return 1
     fi
+    fi  # not a planned move
 
     [ -n "${PROMOTE_EVIDENCE}" ] || PROMOTE_EVIDENCE="force:${PROMOTE_OPERATOR}"
 

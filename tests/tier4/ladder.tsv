@@ -26,6 +26,9 @@
 #                                 claim (#4), or holds a held registration of it
 #              hostmute=<-|charlie> a living peer that answers placement but
 #                                 not `placement --hosted`
+#              evac=<-|held|running|unheld|silent|dead>
+#                                 run the ladder with --evacuation, the home
+#                                 answering the hosted question this way (#6)
 #              hold=<-|active|expired|garbage>
 #                                 a planned hold on the dead node, recorded on
 #                                 this node (#6)
@@ -132,6 +135,11 @@ hold-active-auto	hold=active auto=1	-	stand-down	-	0 hold	1
 hold-forced	hold=active	hold	proceed	fence:mock	-	0
 hold-expired	hold=expired	-	proceed	fence:mock	-	0
 hold-garbage	hold=garbage	-	abort	-	0 hold	1
+evac-held	evac=held guest=web01	-	proceed	planned:%OP%	-	0
+evac-running	evac=running guest=web01	-	abort	-	1 planned	1
+evac-unheld	evac=unheld guest=web01	-	abort	-	1 planned	1
+evac-silent	evac=silent guest=web01	-	abort	-	1 planned	1
+evac-dead	evac=dead guest=web01	-	abort	-	1 planned	1
 peer-cannot-report	peermute=charlie	-	abort	fence:mock	-	1
 peer-cannot-report-forced	peermute=charlie	all	abort	fence:mock	-	1
 kernel-differs	kernel=differs	-	force-only	fence:mock	-	1
