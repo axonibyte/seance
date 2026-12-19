@@ -77,6 +77,8 @@ export SEANCE_ROOT
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../../lib/gate.subr
 . "${T_ROOT}/lib/gate.subr"
+# shellcheck source=../../lib/hold.subr
+. "${T_ROOT}/lib/hold.subr"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../../lib/promote.subr
 . "${T_ROOT}/lib/promote.subr"
@@ -544,6 +546,7 @@ world_build()
     _hosts=-
     _hostmute=-
     _schema=current
+    _hold=-
     _peermute=-
     _kernel=same
     _guest=web01
@@ -578,6 +581,7 @@ world_build()
             hosts)   _hosts=${_v} ;;
             hostmute) _hostmute=${_v} ;;
             schema)  _schema=${_v} ;;
+            hold)    _hold=${_v} ;;
             peermute) _peermute=${_v} ;;
             kernel)  _kernel=${_v} ;;
             guest)   _guest=${_v} ;;
@@ -828,6 +832,15 @@ pool0/bravo/standby/alpha/${REPL_SYS_GUEST}"
             printf 'adapter_guest_schema_migrate %s\tfail\n' "${_guest}" >> "${SEANCE_MOCK_SCRIPT}"
             printf 'adapter_guest_schema_check %s\tok\tbhyvenic.nic_vlan_untagged\n' "${_guest}" >> "${SEANCE_MOCK_SCRIPT}" ;;
     esac
+    # hold=<active|expired|garbage>: the dead node is under a planned hold on
+    # THIS node (#6), still standing, already expired, or unreadable.
+    mkdir -p "${SEANCE_STATE_DIR}/hold"
+    case "${_hold}" in
+        -) ;;
+        active)  printf '%s %s cal reboot\n' "$(( NOW - 60 ))" "$(( NOW + 3600 ))" > "${SEANCE_STATE_DIR}/hold/alpha" ;;
+        expired) printf '%s %s cal reboot\n' "$(( NOW - 7260 ))" "$(( NOW - 60 ))" > "${SEANCE_STATE_DIR}/hold/alpha" ;;
+        garbage) printf 'not a record\n' > "${SEANCE_STATE_DIR}/hold/alpha" ;;
+    esac
     if [ "${_hostmute}" != "-" ]; then
         WORLD_HOSTED_MUTE="${_hostmute}-mgmt.example.net"
     else
@@ -1059,7 +1072,7 @@ fi
 # One assertion per row, plus the twenty-five named assertions below. A table
 # with no rows would have produced a green run of nothing, which is why the
 # count is derived from the table rather than written down.
-t_plan $(( NROWS + 131 ))
+t_plan $(( NROWS + 139 ))
 
 SAVED=$( t_tmpdir )
 AUTO_ROWS=""
@@ -1236,6 +1249,21 @@ t_like "$( cat "${SAVED}/schema-stuck.out" )" \
     "a guest whose schema cannot be brought current is refused with the missing columns named"
 t_unlike "$( cat "${SAVED}/schema-stuck.mock" )" 'adapter_guest_start' \
     "and it is not started: it would boot without the rows the platform cannot read"
+t_like "$( cat "${SAVED}/hold-active.out" )" \
+    '^rung 0 hold: stand-down — alpha is under a planned hold by cal since .*, [0-9]+s left \(reboot\)' \
+    "an active hold stops the ladder at rung 0 with the operator, the time left and the reason (#6)"
+t_unlike "$( cat "${SAVED}/hold-active.out" )" '^rung 4 fence' "and the fence is never reached: a reboot is not a death"
+t_unlike "$( cat "${SAVED}/hold-active.mock" )" 'adapter_guest_register' "and nothing is promoted"
+t_like "$( cat "${SAVED}/hold-active.out" )" 'seance release-node alpha, or seance promote alpha --force=hold' \
+    "and it names both ways out"
+t_like "$( cat "${SAVED}/hold-active-auto.out" )" '^rung 0 hold: stand-down' \
+    "the automatic path stands down the same way: this is the reboot-is-a-fence edge, closed"
+t_like "$( cat "${SAVED}/hold-forced.out" )" '^rung 0 hold: forced — planned hold by cal .*overridden by --force=hold' \
+    "--force=hold is the human's way past it, and says who"
+t_like "$( cat "${SAVED}/hold-expired.out" )" '^rung 0 hold: pass — hold by cal EXPIRED [0-9]+s ago \(reboot\) -- an expired hold is reported and ignored' \
+    "an expired hold is named and then ignored: a forgotten hold must not disable HA"
+t_like "$( cat "${SAVED}/hold-garbage.out" )" '^rung 0 hold: abort — the hold record for alpha cannot be read' \
+    "an unreadable hold record is an abort: it is neither a hold nor no hold"
 t_like "$( cat "${SAVED}/host-cannot-report.out" )" \
     'living peer\(s\) charlie could not say what they host' \
     "a living peer that answers placement but not the hosted question stops the promotion, named"

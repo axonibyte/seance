@@ -58,6 +58,8 @@ set -u
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../../lib/gate.subr
 . "${T_ROOT}/lib/gate.subr"
+# shellcheck source=../../lib/hold.subr
+. "${T_ROOT}/lib/hold.subr"
 
 SEANCE="${T_ROOT}/bin/seance"
 FIX="${T_ROOT}/tests/vectors/upgrade"

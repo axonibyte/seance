@@ -145,7 +145,7 @@ exit 0"
 # exit code described at the top of this file.
 status_report()
 {
-    local _tsv _home _now _skew _conf _lsha _lkern _tmp _pmap _phave _part _cif _owner _vhid _vip _cstate
+    local _tsv _home _now _skew _conf _lsha _lkern _tmp _pmap _phave _part _cif _owner _vhid _vip _cstate _hnode _hstate _hdesc
     local _guest _type _running _held _names _row _peer _peers _ghome
     local _rec _ts _tick _rc _age _age_h _verdict _max _fresh _total
     local _psha _pkern _line _guests
@@ -355,6 +355,19 @@ status_report()
     else
         printf 'carp%snot-configured\n' "${STATUS_TAB}"
     fi
+
+    # --- planned holds (#6) -------------------------------------------------
+    hold_list "${_now}" | while IFS="${STATUS_TAB}" read -r _hnode _hstate _hdesc; do
+        [ -n "${_hnode}" ] || continue
+        if [ "${_tsv}" -eq 0 ]; then
+            printf 'hold: %s %s -- %s\n' "${_hnode}" "${_hstate}" "${_hdesc}"
+        else
+            printf 'hold%s%s%s%s%s%s\n' "${STATUS_TAB}" "${_hnode}" "${STATUS_TAB}" "${_hstate}" "${STATUS_TAB}" "${_hdesc}"
+        fi
+        [ "${_hstate}" = active ] && status_warn "hold: ${_hnode} is under a planned hold; it will not be promoted while it stands"
+        [ "${_hstate}" = expired ] && status_warn "hold: the hold on ${_hnode} has expired and is still recorded; seance release-node ${_hnode}"
+        [ "${_hstate}" = unreadable ] && status_warn "hold: the hold record for ${_hnode} cannot be read; a promotion of it would abort"
+    done
 
     # --- the mesh: kernels and the configuration --------------------------
     for _peer in $( conf_nodes ); do

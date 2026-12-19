@@ -64,7 +64,7 @@ t_plan 16
 # ---------------------------------------------------------------------------
 
 FORCEABLE=$( forceable )
-t_is "${FORCEABLE}" "quorum fence lineage kernel" \
+t_is "${FORCEABLE}" "hold quorum fence lineage kernel" \
     "the forceable rungs are read out of lib/promote.subr, not written down here"
 
 NAMES=$( doc_force_names | tr '\n' ' ' )

@@ -56,6 +56,8 @@ export SEANCE_ROOT
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../../lib/gate.subr
 . "${T_ROOT}/lib/gate.subr"
+# shellcheck source=../../lib/hold.subr
+. "${T_ROOT}/lib/hold.subr"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../mock-adapter.subr
 . "${T_ROOT}/tests/mock-adapter.subr"

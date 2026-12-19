@@ -733,13 +733,15 @@ seance promote alpha                       # walk the ladder for alpha's estate
 seance promote alpha --guest web01         # one guest of it
 seance promote alpha --force=fence         # accept a fence that could not confirm
 seance promote alpha --force=quorum,lineage
-seance promote alpha --force               # every forceable rung
+seance promote alpha --force=hold          # it was under a planned hold, and it is dead after all
+seance promote alpha --force               # every forceable rung except hold, which must be named
 seance promote alpha --auto                # what devd runs; no human anywhere
 ```
 
 | Rung | What it asks | What stops it |
 | --- | --- | --- |
 | 0 arming | `--auto` only: is the fleet key `auto` 1 **and** does this node's `auto_promote` name the corpse? | either switch off aborts, before anything waits or fences |
+| 0 hold | both paths: is the node under a **planned hold** (`seance hold-node`)? | an active hold is a stand-down, before anything waits or fences: a reboot somebody announced is not a death. `--force=hold` overrides it; an expired hold is reported and ignored |
 | 1 debounce | is the trigger still true? | manual: `n/a`. `--auto`: wait `debounce`, then this node must still be CARP MASTER for the dead node's vhid, or it was a link that flapped |
 | 2 quorum | `1 + reachable_others > N/2`? | a freeze is `notify`, and `--force=quorum` is the documented N=2 / even-N escape |
 | 3 probes | does the dead node answer ping or ssh? | **any** answer aborts, and no `--force` can reach this rung |
@@ -919,6 +921,50 @@ a link to the module's **verb wrapper** (the `seance` file at the module root)
 somewhere on that user's `PATH`. Not to `bin/seance`: the plain dispatcher is
 not told which node it is on, and a peer that answers `no config file` is a
 peer that could not report.
+
+### seance hold-node
+
+Declare a **planned** outage of a node, so that its heirs do not treat the
+reboot as a death.
+
+```sh
+seance hold-node bravo                              # 2 h by default
+seance hold-node bravo --ttl 1800 --reason "base upgrade"
+seance release-node bravo                           # when it is back
+```
+
+Without this, a node rebooted on purpose looks to an armed heir exactly like a
+node that died: its vhid goes MASTER on the heir, `promote-event` fires, the
+debounce passes while the node is in POST, the death probes fail because it is
+in POST, and the fence turns a reboot into a power-off. The ladder is doing what
+it was built to do; nobody got to say "I know".
+
+The hold is a **record on every node of the configuration** — written locally
+and on each peer over the mesh (`hold-node <node> --local`, internal) — because
+the peers are the ones that will be asked to act and the node under maintenance
+is the one that cannot be asked anything while it reboots. Every node reports
+`hold: <node> ok`; the verdict line says whether **every** node took it, and a
+peer that did not is named, because a hold missing from an armed heir does not
+hold. The verb exits non-zero in that case.
+
+While a hold stands, `seance promote <node>` — typed or `--auto` — stops at
+rung 0 with a stand-down: nothing promoted, nothing fenced, one notification.
+`--force=hold` is the override for the human who has established that the node
+is dead after all. `--operator <who>` records who set it (defaults to the
+calling user).
+
+**A hold expires**, after `--ttl` seconds (default 7200). A hold nobody
+released would otherwise disable HA for that node forever and silently, and the
+forgotten hold is the likelier failure. `status` and `verify` name an active
+hold on every run; an expired one is reported and then ignored by the ladder,
+and `release-node` clears the record.
+
+### seance release-node
+
+The other half of `hold-node`: lift the hold on every node. Same fan-out, same
+verdict line, same rule about a peer that did not answer. `--local`,
+`--operator`, `--ttl` and `--reason` are accepted for symmetry with
+`hold-node` and ignored where they have no meaning.
 
 ### seance config
 

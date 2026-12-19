@@ -962,7 +962,7 @@ verify_devd()
 verify_report()
 {
     local _home _conf _lsha _now _skew _peer _addr _tmp _selfroot
-    local _psha _pdate _delta _sroot _root _line _ds _mp _cm _guest _names _n_schema _missing
+    local _psha _pdate _delta _sroot _root _line _ds _mp _cm _guest _names _n_schema _missing _hnode _hstate _hdesc
 
     if ! conf_check > /dev/null; then
         conf_check
@@ -1139,6 +1139,17 @@ verify_report()
         # 5b. and what the replicas THIS node holds for that peer say they are
         # replicas OF (D-183) -- local datasets, under this node's own root.
         [ -n "${_selfroot}" ] && verify_replica_identity "${_selfroot}" "${_peer}" "${_tmp}/hosted.${_peer}"
+    done
+
+    # 5c. planned holds (#6): an active one is a warning every run, so that
+    # a hold nobody released is not a silent loss of HA for that node.
+    hold_list "${_now}" | while IFS="${VERIFY_TAB}" read -r _hnode _hstate _hdesc; do
+        [ -n "${_hnode}" ] || continue
+        case "${_hstate}" in
+            active)     verify_warn "hold: ${_hnode} is under a ${_hdesc} -- no heir will promote or fence it while this stands (seance release-node ${_hnode} when the work is done)" ;;
+            expired)    verify_warn "hold: ${_hnode}: ${_hdesc}; the record is still there and the ladder now ignores it -- seance release-node ${_hnode}" ;;
+            unreadable) verify_fail "hold: the hold record for ${_hnode} cannot be read (${_hdesc}); a promotion of ${_hnode} would abort at rung 0" ;;
+        esac
     done
 
     # 6. the schedule

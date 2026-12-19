@@ -100,7 +100,7 @@
 #   "local"); seance targets FreeBSD sh and nothing else (handoff §5).
 
 # The rungs a --force may name. `probes` is deliberately absent (D-44 item 1).
-PROMOTE_FORCEABLE="quorum fence lineage kernel"
+PROMOTE_FORCEABLE="hold quorum fence lineage kernel"
 
 # The separator in a rung line. Spelled once so that the log's grammar is one
 # constant rather than a habit repeated eleven times.
@@ -380,7 +380,12 @@ promote_parse_force()
     _v=${1:-}
 
     if [ -z "${_v}" ]; then
-        PROMOTE_FORCE=${PROMOTE_FORCEABLE}
+        # A bare --force is every forceable rung EXCEPT hold. A hold is a
+        # declaration by a person that the node is alive and being worked
+        # on; overriding it must be typed by name (--force=hold), never swept
+        # up in "force everything".
+        PROMOTE_FORCE=$( printf '%s\n' "${PROMOTE_FORCEABLE}" | tr ' ' '\n' | grep -v '^hold$' | tr '\n' ' ' )
+        PROMOTE_FORCE=${PROMOTE_FORCE% }
         return 0
     fi
 
@@ -417,6 +422,69 @@ promote_parse_force()
     fi
 
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# Rung 0 -- a planned hold (#6)
+# ---------------------------------------------------------------------------
+
+# promote_rung_hold <now>
+#
+# A node under `seance hold-node` is being worked on: its vhid dropping is
+# the reboot the operator announced, not a death. Automatic or typed, the
+# ladder stands down here, before any rung that could touch the node --
+# unless a human says --force=hold, which is the one way to promote a node
+# that somebody declared alive. An EXPIRED hold is named and then ignored: a
+# forgotten hold must not disable HA for a node forever. A hold file that
+# cannot be read is an abort either way: it is not "no hold".
+promote_rung_hold()
+{
+    local _now _rec _st
+
+    _now=$1
+    _rec=$( hold_state "${PROMOTE_DEAD}" "${_now}" )
+    _st=$?
+    case "${_st}" in
+        1)
+            return 0
+            ;;
+        0)
+            if promote_forced hold; then
+                promote_rung 0 hold forced \
+                    "$( hold_describe "${_rec}" "${_now}" | tr -d '\n' )," \
+                    "overridden by --force=hold (operator ${PROMOTE_OPERATOR})"
+                PROMOTE_EVIDENCE="force:${PROMOTE_OPERATOR}"
+                return 0
+            fi
+            promote_rung 0 hold stand-down \
+                "${PROMOTE_DEAD} is under a $( hold_describe "${_rec}" "${_now}" | tr -d '\n' )." \
+                "Its vhid dropping is the outage that was announced, not a death: nothing is" \
+                "promoted and nothing is fenced. When it is really dead: seance release-node" \
+                "${PROMOTE_DEAD}, or seance promote ${PROMOTE_DEAD} --force=hold."
+            PROMOTE_DISPOSITION=stand-down
+            if [ "${PROMOTE_AUTO}" -eq 1 ]; then
+                printf 'CARP MASTER for %s observed, and %s is under a %s Nothing was promoted or fenced. If it is dead after all: seance release-node %s, then seance promote %s.\n' \
+                    "${PROMOTE_DEAD}" "${PROMOTE_DEAD}" "$( hold_describe "${_rec}" "${_now}" | tr -d '\n' )" \
+                    "${PROMOTE_DEAD}" "${PROMOTE_DEAD}" |
+                    promote_event_notify notice "seance: ${PROMOTE_DEAD} under a planned hold; not promoted"
+            fi
+            return 1
+            ;;
+        2)
+            promote_rung 0 hold pass \
+                "$( hold_describe "${_rec}" "${_now}" | tr -d '\n' ) -- an expired hold is" \
+                "reported and ignored; release-node ${PROMOTE_DEAD} clears the record"
+            seance_log warning "promote: the hold on ${PROMOTE_DEAD} expired; proceeding as if there were none"
+            return 0
+            ;;
+        *)
+            promote_rung 0 hold abort \
+                "the hold record for ${PROMOTE_DEAD} cannot be read [${_rec}]; it is neither" \
+                "a hold nor no hold. Fix or remove it (seance release-node ${PROMOTE_DEAD})."
+            PROMOTE_DISPOSITION=abort
+            return 1
+            ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
@@ -2721,6 +2789,14 @@ promote_run()
         return 2
     }
 
+    # --- rung 0, both paths: is this a PLANNED outage (#6) -----------------
+    if ! promote_rung_hold "${_now}"; then
+        PROMOTE_STOPPED_RUNG="0 hold"
+        printf 'promote: stopped at rung %s%s%s\n' \
+            "${PROMOTE_STOPPED_RUNG}" "${PROMOTE_SEP}" "${PROMOTE_DISPOSITION}"
+        [ "${PROMOTE_AUTO}" -eq 1 ] && promote_auto_report
+        return 1
+    fi
     # --- rung 1 -----------------------------------------------------------
     if ! promote_rung_debounce; then
         PROMOTE_STOPPED_RUNG="1 debounce"

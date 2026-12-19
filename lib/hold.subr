@@ -1,0 +1,201 @@
+# shellcheck shell=sh
+# shellcheck disable=SC3043
+#   'local' is not in POSIX sh but is implemented by FreeBSD /bin/sh (sh(1),
+#   "local"); seance targets FreeBSD sh and nothing else (handoff §5).
+#
+# A planned hold on a node (#6).
+#
+# THE EDGE THIS REMOVES. A node rebooted on purpose looks, to an armed heir,
+# exactly like a node that died: its vhid goes MASTER on the heir, devd fires
+# promote-event, the debounce passes while the node is in POST, the death
+# probes fail because it is in POST, and the fence turns a reboot into a
+# power-off. The ladder is doing what it was built to do; the operator never
+# got to say "I know".
+#
+# `seance hold-node <node>` is how the operator says it. The hold is a RECORD
+# ON EVERY PEER -- this node included -- because the peers are the ones that
+# will be asked to act, and the node under maintenance is the one that cannot
+# be asked anything while it reboots. The ladder reads its own copy and stands
+# down: no fence, no promotion, one line in syslog, one notification, and a
+# clear way to override (--force=hold) for the human who knows better.
+#
+# A HOLD EXPIRES. A hold nobody released would otherwise disable HA for that
+# node forever and silently; a forgotten hold is the more likely failure, so
+# the default is two hours, every record carries its expiry, verify names an
+# active hold on every run, and an expired hold is reported and then ignored.
+#
+# One file per held node, under the state directory:
+#
+#     <state>/hold/<node>    "<set_epoch> <expires_epoch> <operator> <reason>"
+
+HOLD_DEFAULT_TTL=7200
+
+# hold_file <node>
+hold_file()
+{
+    local _d
+
+    _d=$( seance_state_dir ) || return 1
+    printf '%s/hold/%s\n' "${_d}" "${1:?}"
+}
+
+# hold_set <node> <operator> <ttl-seconds> <reason> <now-epoch>
+hold_set()
+{
+    local _f _node _op _ttl _reason _now
+
+    _node=${1:?}
+    _op=${2:-unknown}
+    _ttl=${3:-${HOLD_DEFAULT_TTL}}
+    _reason=${4:-}
+    _now=${5:?}
+
+    case "${_ttl}" in
+        ''|*[!0123456789]*) return 2 ;;
+    esac
+    [ "${_ttl}" -gt 0 ] || return 2
+
+    _f=$( hold_file "${_node}" ) || return 1
+    mkdir -p "${_f%/*}" || return 1
+    printf '%s %s %s %s\n' "${_now}" $(( _now + _ttl )) "${_op}" "${_reason}" > "${_f}"
+}
+
+# hold_clear <node>  -- rc 0 whether or not there was one.
+hold_clear()
+{
+    local _f
+
+    _f=$( hold_file "${1:?}" ) || return 1
+    rm -f "${_f}"
+}
+
+# hold_read <node>  -- the record, or rc 1 when none.
+hold_read()
+{
+    local _f _line
+
+    _f=$( hold_file "${1:?}" ) || return 1
+    [ -r "${_f}" ] || return 1
+    _line=""
+    read -r _line < "${_f}"
+    [ -n "${_line}" ] || return 1
+    printf '%s\n' "${_line}"
+}
+
+# hold_state <node> <now-epoch>
+#
+# Prints the record and returns 0 ACTIVE, 1 NONE, 2 EXPIRED, 3 UNREADABLE (a
+# file that is there but does not parse -- which is reported, never read as
+# "no hold" and never as "held": the caller decides, out loud).
+hold_state()
+{
+    local _rec _set _exp _rest
+
+    _rec=$( hold_read "${1:?}" ) || return 1
+    _set=${_rec%% *}
+    _rest=${_rec#* }
+    _exp=${_rest%% *}
+    case "${_set}${_exp}" in
+        ''|*[!0123456789]*) printf '%s\n' "${_rec}"; return 3 ;;
+    esac
+    printf '%s\n' "${_rec}"
+    [ "${2:?}" -lt "${_exp}" ] && return 0
+    return 2
+}
+
+# hold_describe <record> <now-epoch>  -- one human line about a record.
+hold_describe()
+{
+    local _rec _set _exp _op _reason _rest _now
+
+    _rec=$1
+    _now=$2
+    _set=${_rec%% *}; _rest=${_rec#* }
+    _exp=${_rest%% *}; _rest=${_rest#* }
+    _op=${_rest%% *}
+    case "${_rest}" in *" "*) _reason=${_rest#* } ;; *) _reason="" ;; esac
+    if [ "${_now}" -lt "${_exp}" ] 2>/dev/null; then
+        printf 'planned hold by %s since %s, %ss left%s' "${_op}" \
+            "$( pol_epoch_to_ts "${_set}" 2>/dev/null || printf '%s' "${_set}" )" \
+            $(( _exp - _now )) "${_reason:+ (${_reason})}"
+    else
+        printf 'hold by %s EXPIRED %ss ago%s' "${_op}" $(( _now - _exp )) "${_reason:+ (${_reason})}"
+    fi
+    printf '\n'
+}
+
+# hold_list <now-epoch>  -- "<node><TAB><state><TAB><description>" per held node.
+hold_list()
+{
+    local _d _f _node _rec _st
+
+    _d=$( seance_state_dir ) || return 1
+    [ -d "${_d}/hold" ] || return 0
+    for _f in "${_d}"/hold/*; do
+        [ -r "${_f}" ] || continue
+        _node=${_f##*/}
+        _rec=$( hold_state "${_node}" "${1:?}" ); _st=$?
+        case "${_st}" in
+            0) printf '%s\tactive\t%s\n' "${_node}" "$( hold_describe "${_rec}" "$1" )" ;;
+            2) printf '%s\texpired\t%s\n' "${_node}" "$( hold_describe "${_rec}" "$1" )" ;;
+            *) printf '%s\tunreadable\t%s\n' "${_node}" "${_rec}" ;;
+        esac
+    done
+}
+
+# hold_fleet <set|clear> <node> <operator> <ttl> <reason> <self> <now>
+#
+# Apply a hold (or its release) on EVERY node of the configuration: locally,
+# and on each peer over the mesh via `seance hold-node --local` /
+# `seance release-node --local`. Prints one line per node and ends with a
+# verdict line; rc 0 only when every node took it. A peer that could not be
+# reached is NAMED, because a hold that is missing on one armed heir is a hold
+# that does not hold.
+hold_fleet()
+{
+    local _op _node _who _ttl _reason _self _now _peer _addr _cmd _out _ok _bad _verb
+
+    _op=$1; _node=$2; _who=$3; _ttl=$4; _reason=$5; _self=$6; _now=$7
+    _ok=""; _bad=""
+
+    case "${_op}" in
+        set)   _verb="hold-node" ;;
+        clear) _verb="release-node" ;;
+        *) return 2 ;;
+    esac
+
+    for _peer in $( conf_nodes ); do
+        if [ "${_peer}" = "${_self}" ]; then
+            if [ "${_op}" = set ]; then
+                hold_set "${_node}" "${_who}" "${_ttl}" "${_reason}" "${_now}" && _ok="${_ok} ${_peer}" || _bad="${_bad} ${_peer}"
+            else
+                hold_clear "${_node}" && _ok="${_ok} ${_peer}" || _bad="${_bad} ${_peer}"
+            fi
+            printf 'hold: %s %s\n' "${_peer}" "$( case " ${_ok} " in *" ${_peer} "*) echo ok ;; *) echo FAILED ;; esac )"
+            continue
+        fi
+        if ! _addr=$( seance_peer_addr "${_peer}" ); then
+            printf 'hold: %s has no node_%s_mgmt address\n' "${_peer}" "${_peer}"
+            _bad="${_bad} ${_peer}"
+            continue
+        fi
+        _cmd="${GATE_REMOTE_PROG} ${_verb} ${_node} --local --operator '${_who}' --ttl ${_ttl}"
+        [ -n "${_reason}" ] && _cmd="${_cmd} --reason '$( printf '%s' "${_reason}" | tr -cd 'A-Za-z0-9 ._:-' )'"
+        if _out=$( seance_ssh "${_addr}" "${_cmd}" 2>&1 ) && printf '%s\n' "${_out}" | grep -q "^hold: ${_peer} ok$"; then
+            printf 'hold: %s ok\n' "${_peer}"
+            _ok="${_ok} ${_peer}"
+        else
+            printf 'hold: %s FAILED (%s)\n' "${_peer}" "$( printf '%s' "${_out}" | tail -1 )"
+            _bad="${_bad} ${_peer}"
+        fi
+    done
+
+    if [ -n "${_bad}" ]; then
+        printf 'hold: %s %s on%s; NOT on%s -- a hold missing from an armed heir does not hold\n' \
+            "${_node}" "$( [ "${_op}" = set ] && echo held || echo released )" "${_ok}" "${_bad}"
+        return 1
+    fi
+    printf 'hold: %s %s on every node (%s)\n' "${_node}" \
+        "$( [ "${_op}" = set ] && echo held || echo released )" "${_ok# }"
+    return 0
+}

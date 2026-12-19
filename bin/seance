@@ -129,6 +129,8 @@ readonly SEANCE_ROOT
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../lib/gate.subr
 . "${SEANCE_ROOT}/lib/gate.subr"
+# shellcheck source=../lib/hold.subr
+. "${SEANCE_ROOT}/lib/hold.subr"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../lib/promote.subr
 . "${SEANCE_ROOT}/lib/promote.subr"
@@ -214,6 +216,16 @@ Verbs:
   placement [--remote|--hosted]
                      print which guests this node hosts away from home;
                      --remote gathers the same from the living peers
+  hold-node <node> [--ttl <seconds>] [--reason <text>] [--operator <who>]
+            [--local]
+                     declare a PLANNED outage of <node> on every node of the
+                     fleet: while the hold stands, no heir promotes or fences
+                     <node> when its vhid drops (a reboot is not a death).
+                     Expires after --ttl (default 7200 s). --local is internal:
+                     a peer writing its own record when asked
+  release-node <node> [--ttl <seconds>] [--reason <text>] [--operator <who>]
+            [--local]
+                     lift the hold on every node
   config [--check] [--file <path>]
                      print the effective configuration; --check validates it
                      and prints one line per problem
@@ -622,6 +634,58 @@ seance_placement()
     placement_report "${_remote}"
 }
 
+# seance_hold_node <set|clear> <node> [--ttl <s>] [--reason <text>] [--local] [--operator <who>]
+#
+# --local is what a peer runs when asked by the node that typed the verb; it
+# writes this node's own record and nothing else. Without it the verb applies
+# the hold on every node of the configuration and ends with a verdict line.
+seance_hold_node()
+{
+    local _op _node _ttl _reason _local _who _now _self _rc
+
+    _op=${1:?}; shift
+    _node=${1:-}
+    [ -n "${_node}" ] || seance_die 2 "${_op}: usage: seance hold-node|release-node <node> [--ttl <seconds>] [--reason <text>]"
+    shift
+    _ttl=${HOLD_DEFAULT_TTL}; _reason=""; _local=0; _who=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --ttl)      shift; _ttl=${1:-} ;;
+            --reason)   shift; _reason=${1:-} ;;
+            --operator) shift; _who=${1:-} ;;
+            --local)    _local=1 ;;
+            *) seance_die 2 "${_op}: unknown argument: $1" ;;
+        esac
+        shift
+    done
+    case "${_ttl}" in ''|*[!0123456789]*) seance_die 2 "${_op}: --ttl wants whole seconds, got [${_ttl}]" ;; esac
+    [ "${_ttl}" -gt 0 ] || seance_die 2 "${_op}: --ttl must be positive"
+
+    seance_load_conf
+    seance_tmp_init
+    conf_has "node_${_node}_nodename" || seance_die 2 "${_op}: no node called \"${_node}\" in the configuration"
+    _self=$( seance_self_key ) || seance_die 2 "${_op}: this node is not in its own configuration"
+    _now=$( pol_now ) || seance_die 1 "${_op}: this node cannot read its own clock"
+    [ -n "${_who}" ] || _who=$( promote_operator )
+
+    if [ "${_local}" -eq 1 ]; then
+        if [ "${_op}" = set ]; then
+            hold_set "${_node}" "${_who}" "${_ttl}" "${_reason}" "${_now}" || seance_die 1 "hold: ${_self} FAILED to record the hold"
+        else
+            hold_clear "${_node}" || seance_die 1 "hold: ${_self} FAILED to clear the hold"
+        fi
+        printf 'hold: %s ok\n' "${_self}"
+        return 0
+    fi
+
+    hold_fleet "${_op}" "${_node}" "${_who}" "${_ttl}" "${_reason}" "${_self}" "${_now}"
+    _rc=$?
+    if [ "${_op}" = set ] && [ "${_rc}" -eq 0 ]; then
+        seance_log notice "hold-node: ${_node} is under a planned hold by ${_who} for ${_ttl}s${_reason:+ (${_reason})}; release with: seance release-node ${_node}"
+    fi
+    return "${_rc}"
+}
+
 # seance_setup [--non-interactive] [--set key=value]... [--out <file>]
 #              [--from <file>] [--answers <file>] [--dump-answers <file>]
 #              [--allow-invalid]
@@ -884,6 +948,14 @@ case "${_verb}" in
         ;;
     placement)
         seance_placement "$@"
+        exit $?
+        ;;
+    hold-node)
+        seance_hold_node set "$@"
+        exit $?
+        ;;
+    release-node)
+        seance_hold_node clear "$@"
         exit $?
         ;;
     config)
