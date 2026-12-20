@@ -8,7 +8,8 @@
 # judged here; and when the peer did not answer, NOTHING is said, because
 # silence is not an empty estate.
 #
-# shellcheck disable=SC3043
+# shellcheck disable=SC3043,SC2034
+#   SC2034: VERIFY_WARN/PASS/FAIL is lib/verify.subr's; the test sets it to script that code.
 set -u
 
 # shellcheck source-path=SCRIPTDIR

@@ -33,6 +33,8 @@
 
 EVACUATE_TAB=$( printf '\t.' )
 EVACUATE_TAB=${EVACUATE_TAB%.}
+# shellcheck disable=SC2034
+#   Read by bin/seance (the verb default for --ttl); sourced files share one namespace.
 EVACUATE_HOLD_TTL=7200
 
 evacuate_say() { printf '%s\n' "$*"; }

@@ -14,7 +14,8 @@
 # (never touched), and a replica that records no guest (left for verify to
 # name). The renames zfs is asked for are the assertion.
 #
-# shellcheck disable=SC3043
+# shellcheck disable=SC3043,SC2034
+#   SC2034: REPL_PROBE_UP is lib/repl.subr's; the test sets it to script that code.
 set -u
 
 # shellcheck source-path=SCRIPTDIR
@@ -25,20 +26,28 @@ SEANCE_ROOT=${T_ROOT}
 export SEANCE_ROOT
 
 # shellcheck source=../../lib/common.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/common.subr"
 # shellcheck source=../../lib/policy.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/policy.subr"
 # shellcheck source=../../lib/conf.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/conf.subr"
 # shellcheck source=../../lib/transport.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/transport.subr"
 # shellcheck source=../../lib/notify.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/notify.subr"
 # shellcheck source=../../lib/zfs.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/zfs.subr"
 # shellcheck source=../../lib/lineage.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/lineage.subr"
 # shellcheck source=../../lib/repl.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/repl.subr"
 
 WORK=$( t_tmpdir )
@@ -74,6 +83,8 @@ EOF2
 chmod 0755 "${SHIM}/logger"
 PATH="${SHIM}:${PATH}"; export PATH
 
+# shellcheck disable=SC2329
+#   A seam: the code under test calls this, not this file.
 seance_ssh() { sh -c "$2"; }
 
 CONF="${WORK}/seance.conf"

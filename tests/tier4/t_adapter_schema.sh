@@ -21,6 +21,7 @@ set -u
 . "$( dirname "$( realpath "$0" )" )/../lib/harness.subr"
 
 # shellcheck source=../../lib/adapter.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/adapter.subr"
 
 command -v sqlite3 > /dev/null 2>&1 || { t_plan 1; t_skip "sqlite3 is not installed here"; t_done; }

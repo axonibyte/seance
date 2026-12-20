@@ -20,6 +20,7 @@ for _l in common policy conf transport notify zfs lineage repl gate hold promote
     # shellcheck disable=SC1090
     . "${T_ROOT}/lib/${_l}.subr"
 done
+# shellcheck source-path=SCRIPTDIR
 # shellcheck source=../mock-adapter.subr
 . "${T_ROOT}/tests/mock-adapter.subr"
 
@@ -82,9 +83,15 @@ SEANCE_MOCK_NODE=alpha; SEANCE_MOCK_WORKDIR=$( t_tmpdir )/workdir; mkdir -p "${S
 
 # the seams
 VERIFY_LOCAL=ok
+# shellcheck disable=SC2329
+#   A seam: the code under test calls this, not this file.
 evacuate_verify_local() { if [ "${VERIFY_LOCAL}" = ok ]; then echo "verify: 30 pass, 0 warn, 0 FAIL"; return 0; fi; echo "FAIL gate: the unit is missing"; echo "verify: 29 pass, 0 warn, 1 FAIL"; return 1; }
 TICK=ok
+# shellcheck disable=SC2329
+#   A seam: the code under test calls this, not this file.
 evacuate_final_tick() { printf 'tick %s %s\n' "$1" "$2" >> "${WORLD_DIR}/tick.log"; if [ "${TICK}" = ok ]; then echo "repl: 1 guests x 1 pairs, 1 ok, 0 failed, 0 skipped, 0 in progress"; return 0; fi; echo "repl: 1 guests x 1 pairs, 0 ok, 1 failed, 0 skipped, 0 in progress"; return 1; }
+# shellcheck disable=SC2329
+#   A seam: the code under test calls this, not this file.
 promote_operator() { echo cal; }
 
 NOW=$( pol_now )

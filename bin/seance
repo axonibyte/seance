@@ -130,10 +130,13 @@ readonly SEANCE_ROOT
 # shellcheck source=../lib/gate.subr
 . "${SEANCE_ROOT}/lib/gate.subr"
 # shellcheck source=../lib/hold.subr
+# shellcheck source-path=SCRIPTDIR
 . "${SEANCE_ROOT}/lib/hold.subr"
 # shellcheck source=../lib/evacuate.subr
+# shellcheck source-path=SCRIPTDIR
 . "${SEANCE_ROOT}/lib/evacuate.subr"
 # shellcheck source=../lib/backup.subr
+# shellcheck source-path=SCRIPTDIR
 . "${SEANCE_ROOT}/lib/backup.subr"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../lib/promote.subr

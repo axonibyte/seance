@@ -59,6 +59,7 @@ set -u
 # shellcheck source=../../lib/gate.subr
 . "${T_ROOT}/lib/gate.subr"
 # shellcheck source=../../lib/hold.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/hold.subr"
 
 SEANCE="${T_ROOT}/bin/seance"

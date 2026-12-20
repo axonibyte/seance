@@ -15,10 +15,13 @@ set -u
 
 SEANCE_ROOT=${T_ROOT}; export SEANCE_ROOT
 # shellcheck source=../../lib/common.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/common.subr"
 # shellcheck source=../../lib/policy.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/policy.subr"
 # shellcheck source=../../lib/hold.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/hold.subr"
 
 WORK=$( t_tmpdir )

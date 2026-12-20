@@ -22,16 +22,22 @@ set -u
 SEANCE_ROOT=${T_ROOT}
 export SEANCE_ROOT
 # shellcheck source=../../lib/common.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/common.subr"
 # shellcheck source=../../lib/policy.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/policy.subr"
 # shellcheck source=../../lib/conf.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/conf.subr"
 # shellcheck source=../../lib/transport.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/transport.subr"
 # shellcheck source=../../lib/zfs.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/zfs.subr"
 # shellcheck source=../../lib/repl.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/repl.subr"
 
 WORK=$( t_tmpdir )

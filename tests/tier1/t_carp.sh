@@ -290,6 +290,7 @@ t_rc 1 "the same for devd" -- carp_render_devd alpha
 # measures the parsing, not the room.
 # ---------------------------------------------------------------------------
 # shellcheck source=../../lib/status.subr
+# shellcheck source-path=SCRIPTDIR
 . "${T_ROOT}/lib/status.subr"
 
 SHIM="${DIR}/bin"
