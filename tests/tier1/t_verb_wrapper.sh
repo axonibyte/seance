@@ -83,7 +83,29 @@ run()
     ERR=$( cat "${DIR}/err" )
 }
 
-t_plan 20
+# runv <mode> <other-args> <word>... -- the same, with the positional vector
+# cbsdsh really hands the script (measured 2026-12-20 against CBSD 15.1.2: the
+# mode= word stays in "$@" and a quoted word stays one parameter), which is
+# what the wrapper must prefer over the re-joined CIX_OTHER_ARGS (#13).
+runv()
+{
+    local _mode _other
+    _mode=$1; _other=$2; shift 2
+    env -i PATH="${PATH}" \
+        subrdir="${FAKE}" tools="${FAKE}/tools" REALPATH_CMD=/bin/realpath \
+        workdir=/wd nodename=alpha.example.net \
+        jailsysdir=/wd/jails-system jaildatadir=/wd/jails-data \
+        jailrcconfdir=/wd/jails-rcconf \
+        dbdir=/wd/var/db etcdir=/wd/etc \
+        CIX_DISTDIR=/usr/local/cbsd myversion=15.0.9 \
+        mode="${_mode}" CIX_OTHER_ARGS="${_other}" \
+        /bin/sh "${TREE}/seance" "$@" > "${DIR}/out" 2> "${DIR}/err"
+    RC=$?
+    OUT=$( cat "${DIR}/out" )
+    ERR=$( cat "${DIR}/err" )
+}
+
+t_plan 27
 
 # --- the bare form ----------------------------------------------------------
 
@@ -157,5 +179,27 @@ env -i PATH="${PATH}" \
 t_is "$?" "0" "reached through a symlink, the wrapper still finds its dispatcher"
 t_like "$( cat "${DIR}/out" )" '^argv:\[version\]$' \
     "and hands it the same arguments"
+
+# --- the vector (#13) --------------------------------------------------------
+#
+# What cbsdsh really provides, and what the wrapper must prefer: a quoted word
+# is one parameter in "$@" and three words in CIX_OTHER_ARGS.
+
+runv "" "hold-node alpha --reason carp key rotation" hold-node alpha --reason "carp key rotation"
+t_like "${OUT}" '^argv:\[hold-node alpha --reason carp key rotation\]$' \
+    "a quoted reason reaches the dispatcher"
+t_like "${OUT}" '^argc:\[4\]$' \
+    "as ONE argument of four, not as three of six (the #13 defect)"
+
+runv "version" "a b" mode=version "a b"
+t_like "${OUT}" '^argv:\[version a b\]$' "mode=<verb> goes first and is not repeated"
+t_like "${OUT}" '^argc:\[2\]$' "and the mode= word itself is dropped from the vector"
+
+runv "" "config --check" config --check
+t_like "${OUT}" '^argc:\[2\]$' "the ordinary bare form is unchanged with a vector"
+
+runv "config" "" mode=config
+t_like "${OUT}" '^argv:\[config\]$' "mode=<verb> alone with a vector runs that verb once"
+t_is "${ERR}" "" "and nothing is said on stderr"
 
 t_done

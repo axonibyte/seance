@@ -194,6 +194,30 @@ export SEANCE_CBSD_DISTDIR SEANCE_CBSD_VERSION
 # tests/tier1/t_verb_wrapper.sh, which drives this file with a faked cbsdsh
 # environment, and observed against real CBSD in docs/cbsd-module-notes.md §2.
 #
+# CIX_OTHER_ARGS IS A STRING, NOT A VECTOR. cbsdsh joins the leftover words
+# with spaces, so re-splitting it here turns `--reason "carp key rotation"`
+# into three arguments and the dispatcher reads "key" as an unknown option
+# (issue #13, seen live 2026-12-20). The original vector is still in "$@":
+# measured against real CBSD, `cbsd seance config --check "two words" --x`
+# reaches this file with $# = 4 and "two words" as one parameter, and the
+# mode= form arrives with `mode=version` as a positional word of its own.
+# So the vector is forwarded as it came, minus the mode= word cbsdsh already
+# consumed into ${mode}, which goes first. CIX_OTHER_ARGS is only the
+# fallback for a shell that hands over no positional parameters at all,
+# which keeps the pre-#13 behaviour for that case and nothing else.
+if [ $# -gt 0 ]; then
+    _n=$#; _i=0
+    while [ ${_i} -lt ${_n} ]; do
+        _a=$1; shift; _i=$(( _i + 1 ))
+        case "${_a}" in
+            mode=*) ;;
+            *) set -- "$@" "${_a}" ;;
+        esac
+    done
+    # shellcheck disable=SC2086
+    #   ${mode} is one word (cbsdsh sets it from a single mode=<verb>).
+    exec ${_MYDIR}/bin/seance ${mode} "$@"
+fi
 # shellcheck disable=SC2086
 #   Deliberate word splitting: ${mode} is one word and ${CIX_OTHER_ARGS} is the
 #   whole bare argument list, which must reach the dispatcher as separate
