@@ -1,0 +1,386 @@
+#!/bin/sh
+# Tier 4 -- off-site backups: seance backup, driven end to end.
+#
+# The real backup_run against the mock adapter, with restic, zfs, pkg and ssh
+# stood in by shims that LOG what they were asked and answer like the real
+# thing. In-process rather than through bin/seance, because the dispatcher
+# pins the base system ahead of PATH (D-171) and a shim could not stand in;
+# the lock refusal is the one path that goes through lockf for real.
+#
+# What is measured is what reached restic -- which repository it was pointed
+# at, which arguments, how many bytes on stdin -- and what the
+# verb printed, because those are the two things an operator has: the verdict
+# and the repository.
+#
+# The mock's world: node alpha, guests web01 (jail, running), db01 (bhyve,
+# running), arc01 (jail, stopped). Peers bravo and charlie.
+#
+# shellcheck disable=SC3043
+set -u
+
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=../lib/harness.subr
+. "$( dirname "$( realpath "$0" )" )/../lib/harness.subr"
+
+SEANCE_ROOT=${T_ROOT}; export SEANCE_ROOT
+for _l in common policy conf transport notify zfs lineage repl gate hold backup; do
+    # shellcheck disable=SC1090
+    . "${T_ROOT}/lib/${_l}.subr"
+done
+# shellcheck source=../mock-adapter.subr
+# shellcheck disable=SC1091
+. "${T_ROOT}/tests/mock-adapter.subr"
+TAB=$( printf '\t.' ); TAB=${TAB%.}
+SEANCE_TMP_REGISTRY=$( t_tmpdir )/registry; : > "${SEANCE_TMP_REGISTRY}"; export SEANCE_TMP_REGISTRY
+t_at_exit 'seance_tmp_cleanup'
+
+SHIM=$( t_tmpdir )/bin; mkdir -p "${SHIM}"
+
+# restic: log "<RESTIC_REPOSITORY>\t<argv>" per invocation, and when asked for
+# --stdin, consume it and log the byte count. The password file's CONTENT must
+# never appear in the arguments, and RESTIC_PASSWORD must never be set.
+cat > "${SHIM}/restic" <<'EOF2'
+set -u
+printf '%s\t%s\n' "${RESTIC_REPOSITORY:-UNSET}" "$*" >> "${WORLD_DIR}/restic.log"
+[ -n "${RESTIC_PASSWORD:-}" ] && printf 'RESTIC_PASSWORD was set\n' >> "${WORLD_DIR}/restic.err"
+printf '%s\n' "${RESTIC_PASSWORD_FILE:-UNSET}" >> "${WORLD_DIR}/restic.pwfile"
+case " $* " in
+    *" --stdin "*) n=$( wc -c | tr -d ' ' ); printf 'stdin %s bytes\n' "${n}" >> "${WORLD_DIR}/restic.log" ;;
+esac
+case "${WORLD_RESTIC:-ok}" in
+    fail) echo "Fatal: unable to open repository" >&2; exit 1 ;;
+    failforget) case " $* " in *" forget "*) echo "Fatal: unable to create lock" >&2; exit 1 ;; esac ;;
+esac
+exit 0
+EOF2
+
+# zfs: the snapshot either succeeds, or (WORLD_ZFS_SNAP=exists) fails because
+# the instant is already taken, in which case the listing confirms every
+# dataset carries it. send prints a known number of bytes.
+cat > "${SHIM}/zfs" <<'EOF2'
+set -u
+printf '%s\n' "$*" >> "${WORLD_DIR}/zfs.log"
+case "$*" in
+    "snapshot -r "*)
+        if [ "${WORLD_ZFS_SNAP:-ok}" = exists ]; then echo "cannot create snapshot: dataset already exists" >&2; exit 1; fi
+        [ "${WORLD_ZFS_SNAP:-ok}" = fail ] && { echo "cannot create snapshot: permission denied" >&2; exit 1; }
+        exit 0 ;;
+    "list -H -o name "*"@"*) [ "${WORLD_ZFS_SNAP:-ok}" = exists ] && exit 0; exit 1 ;;
+    "send -c -p "*) head -c 4096 /dev/zero; case "${WORLD_ZFS_SEND:-ok}" in fail) exit 1 ;; fail:*) case "$*" in *"${WORLD_ZFS_SEND#fail:}"*) exit 1 ;; esac ;; esac; exit 0 ;;
+    *) echo "unexpected zfs $*" >&2; exit 1 ;;
+esac
+EOF2
+
+cat > "${SHIM}/pkg" <<'EOF2'
+set -u
+printf '%s\n' "$*" >> "${WORLD_DIR}/pkg.log"
+case "$*" in
+    "prime-list") printf 'restic-0.18.0\nseance-0.7.0\n'; exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF2
+
+# ssh: alive peers answer the hosted question from WORLD_HOSTED_<peer>; a
+# dead one refuses the connection.
+cat > "${SHIM}/ssh" <<'EOF2'
+set -u
+prev=""; cur=""
+for a in "$@"; do prev=${cur}; cur=$a; done
+addr=${prev#*@}; cmd=${cur}
+printf '%s %s\n' "${addr}" "${cmd}" >> "${WORLD_DIR}/ssh.log"
+case " ${WORLD_SSH_ALIVE:-} " in *" ${addr} "*) ;; *) echo "ssh: connect to host ${addr}: Connection refused" >&2; exit 255 ;; esac
+case "${cmd}" in
+    "exit 0") exit 0 ;;
+    *"placement --hosted")
+        peer=${addr%%-*}
+        f="${WORLD_DIR}/hosted.${peer}"
+        n=0
+        if [ -f "${f}" ]; then cat "${f}"; n=$( wc -l < "${f}" | tr -d ' ' ); fi
+        printf 'placement: hosted %s guest(s)\n' "${n}"; exit 0 ;;
+    *) echo "unexpected ssh ${cmd}" >&2; exit 1 ;;
+esac
+EOF2
+cat > "${SHIM}/logger" <<'EOF2'
+exit 0
+EOF2
+chmod 0755 "${SHIM}"/*
+PATH="${SHIM}:${PATH}"; export PATH
+
+CONF_DIR=$( t_tmpdir )
+PW="${CONF_DIR}/backup.pass"; printf 'hunter2-the-repository-password\n' > "${PW}"; chmod 0600 "${PW}"
+NPW="${CONF_DIR}/node.pass"; printf 'node-repository-password\n' > "${NPW}"; chmod 0600 "${NPW}"
+
+# write_conf [extra lines...]
+write_conf()
+{
+    CONF="${CONF_DIR}/seance.conf"
+    {
+        cat <<EOF2
+cadence=900
+staleness_max=2700
+standby_root=standby0
+node_alpha_nodename=alpha
+node_alpha_mgmt=alpha-mgmt.example.net
+node_alpha_heir=bravo
+node_alpha_heir2=charlie
+node_bravo_nodename=bravo
+node_bravo_mgmt=bravo-mgmt.example.net
+node_bravo_heir=alpha
+node_charlie_nodename=charlie
+node_charlie_mgmt=charlie-mgmt.example.net
+node_charlie_heir=alpha
+backup_repo=sftp:backup@archive.example.net:archives/site/cluster
+backup_password_file=${PW}
+backup_ssh_key=${CONF_DIR}/key
+backup_ssh_opts=-o UserKnownHostsFile=${CONF_DIR}/kh
+backup_node_paths=${CONF_DIR} /nonexistent/path
+EOF2
+        for _l in "$@"; do printf '%s\n' "${_l}"; done
+    } > "${CONF}"
+    conf_load "${CONF}" || { echo "the fixture configuration did not load" >&2; exit 2; }
+}
+
+world()
+{
+    WORLD_DIR=$( t_tmpdir ); export WORLD_DIR
+    WORLD_SSH_ALIVE="bravo-mgmt.example.net charlie-mgmt.example.net"; export WORLD_SSH_ALIVE
+    WORLD_RESTIC=ok; WORLD_ZFS_SNAP=ok; WORLD_ZFS_SEND=ok; export WORLD_RESTIC WORLD_ZFS_SNAP WORLD_ZFS_SEND
+    SEANCE_STATE_DIR="${WORLD_DIR}/state"; SEANCE_RUN_DIR="${WORLD_DIR}/run"; export SEANCE_STATE_DIR SEANCE_RUN_DIR
+    mkdir -p "${SEANCE_STATE_DIR}" "${SEANCE_RUN_DIR}"
+    SEANCE_MOCK_LOG="${WORLD_DIR}/mock.log"; SEANCE_MOCK_SCRIPT="${WORLD_DIR}/mock.script"; export SEANCE_MOCK_LOG SEANCE_MOCK_SCRIPT
+    : > "${SEANCE_MOCK_SCRIPT}"
+    SEANCE_MOCK_NODE=alpha; SEANCE_MOCK_WORKDIR="${WORLD_DIR}/workdir"; export SEANCE_MOCK_NODE SEANCE_MOCK_WORKDIR
+    mkdir -p "${SEANCE_MOCK_WORKDIR}/jails-system/web01" "${SEANCE_MOCK_WORKDIR}/jails-system/db01" "${SEANCE_MOCK_WORKDIR}/jails-system/arc01"
+    SEANCE_BACKUP_METRICS="${WORLD_DIR}/metrics/seance-backup.prom"; export SEANCE_BACKUP_METRICS
+    mkdir -p "${WORLD_DIR}/metrics"
+}
+
+# run_backup [--guest g] [--dry-run] [--prune] [--node-only] [--unlocked]
+#
+# backup_run in a subshell, holding the lock already (as the re-entered run
+# does) unless --unlocked asks for the lockf path.
+run_backup()
+{
+    local _g _dry _prune _node _locked
+    _g=""; _dry=0; _prune=0; _node=0; _locked=1
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --guest) shift; _g=$1 ;;
+            --dry-run) _dry=1 ;;
+            --prune) _prune=1 ;;
+            --node-only) _node=1 ;;
+            --unlocked) _locked=0 ;;
+        esac
+        shift
+    done
+    OUT=$( backup_run "${_g}" "${_dry}" "${_prune}" "${_node}" "${_locked}" 2> "${WORLD_DIR}/stderr" ); RC=$?
+}
+
+restic_calls() { grep -v '^stdin ' "${WORLD_DIR}/restic.log" 2>/dev/null; }
+
+t_plan 82
+
+# ---------------------------------------------------------------------------
+# A plain run: the two running guests, arc01 stopped at home with peers alive
+# and nobody running it, then the node step into the SAME repository.
+# ---------------------------------------------------------------------------
+write_conf; world
+run_backup
+t_is "${RC}" "0" "a clean run exits 0"
+t_like "${OUT}" "^backup web01: ok \(running here\)" "web01 runs here and is sent"
+t_like "${OUT}" "backup db01: ok \(running here\)" "db01 runs here and is sent"
+t_like "${OUT}" "backup arc01: ok \(stopped at home, no living peer runs it\)" "arc01 is stopped at home and nobody else runs it: ours"
+t_like "${OUT}" "backup node: ok" "the node step ran"
+t_like "${OUT}" "backup: 3 ok, 0 failed, 0 skipped, node ok$" "and the summary counts"
+
+t_is "$( grep -c 'placement --hosted' "${WORLD_DIR}/ssh.log" )" "2" "both living peers were asked what they host, once each"
+t_is "$( restic_calls | grep -c 'backup --stdin --stdin-filename' )" "4" "four streams reached restic: one per dataset (web01, db01 and its disk, arc01)"
+t_like "$( restic_calls )" "archives/site/cluster	-o sftp.command=ssh -i ${CONF_DIR}/key -o UserKnownHostsFile=${CONF_DIR}/kh backup@archive.example.net -s sftp backup --stdin --stdin-filename web01/root.zfs --host seance --tag guest=web01 --tag node=alpha" \
+    "a root stream is named <guest>/root.zfs, labelled and tagged, over the configured sftp command"
+t_like "$( restic_calls )" "stdin-filename db01/root.zfs --host seance --tag guest=db01" "a bhyve guest's root dataset is one stream"
+t_like "$( restic_calls )" "stdin-filename db01/dsk1.vhd.zfs --host seance --tag guest=db01" "and its disk volume another, named under the guest"
+t_is "$( grep -c '^stdin 4096 bytes' "${WORLD_DIR}/restic.log" )" "4" "and every stream's bytes arrived on restic's stdin"
+t_unlike "$( cat "${WORLD_DIR}/restic.log" "${WORLD_DIR}/zfs.log" )" "(^|[ 	])-R([ 	]|$)" "no replication package anywhere: -R appears in neither restic's nor zfs's arguments"
+t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^send -c -p pool0/db01/dsk1.vhd@seance-alpha-" "each dataset is a plain full stream with its properties"
+t_like "$( restic_calls )" "backup ${SEANCE_MOCK_WORKDIR}/jails-system/web01 --host seance --tag guest=web01" "the registration directory follows the stream"
+t_like "$( restic_calls | tail -n 1 )" "^sftp:backup@archive.example.net:archives/site/cluster	.* backup ${CONF_DIR} ${SEANCE_MOCK_WORKDIR}/jails-system/web01 ${SEANCE_MOCK_WORKDIR}/jails-system/db01 ${SEANCE_MOCK_WORKDIR}/jails-system/arc01 .*/packages.txt --host alpha --tag node=alpha$" \
+    "the node step carries the node paths that exist, every registration and the package list, to the guest repository when no node repository is set"
+t_unlike "$( restic_calls )" "/nonexistent/path" "a node path that does not exist is left out"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "warning: backup node: /nonexistent/path does not exist here and is left out" "and the warning says so"
+t_is "$( grep -c forget "${WORLD_DIR}/restic.log" )" "0" "no forget without --prune"
+t_rc 1 "RESTIC_PASSWORD was never in restic's environment" -- test -s "${WORLD_DIR}/restic.err"
+t_unlike "$( cat "${WORLD_DIR}/restic.log" )" "hunter2" "the password text is not on any restic argument"
+t_is "$( sort -u "${WORLD_DIR}/restic.pwfile" )" "${PW}" "restic was handed the password FILE, every time"
+t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^snapshot -r pool0/web01@seance-alpha-[0-9]*T[0-9]*Z$" "the snapshot is recursive, in this node's lineage"
+t_like "$( cat "${WORLD_DIR}/zfs.log" )" "send -c -p pool0/web01@seance-alpha-" "and the send is a plain compressed stream with properties"
+t_unlike "$( cat "${WORLD_DIR}/zfs.log" )" "destroy" "nothing here destroys a snapshot"
+
+M="${SEANCE_BACKUP_METRICS}"
+t_like "$( cat "${M}" )" "^seance_backup_last_run_timestamp_seconds [0-9]*$" "metrics: the run is stamped"
+t_like "$( cat "${M}" )" 'seance_backup_last_rc[{]guest="web01"[}] 0' "metrics: a guest's rc"
+t_like "$( cat "${M}" )" 'seance_backup_last_success_timestamp_seconds[{]guest="arc01"[}] [0-9]*' "metrics: a guest's last success"
+t_like "$( cat "${M}" )" 'seance_backup_last_rc[{]guest="_node"[}] 0' "metrics: the node step as _node"
+
+# ---------------------------------------------------------------------------
+# backup=no, and a stopped home guest a peer runs
+# ---------------------------------------------------------------------------
+write_conf "guest_db01_backup=no"; world
+printf 'hosted\tarc01\t1\t0\n' > "${WORLD_DIR}/hosted.bravo"
+run_backup
+t_is "${RC}" "0" "skips are not failures"
+t_like "${OUT}" "backup db01: skip \(backup=no in the configuration\)" "backup=no is honoured and said"
+t_like "${OUT}" "backup arc01: skip \(hosted and running on bravo, which sends it\)" "a stopped home guest that bravo runs is bravo's to send"
+t_like "${OUT}" "backup: 1 ok, 0 failed, 2 skipped, node ok$" "summary"
+t_is "$( restic_calls | grep -c 'stdin-filename' )" "1" "only web01 streamed"
+t_like "$( restic_calls | tail -n 1 )" "jails-system/db01 .*jails-system/arc01" "but the node step still carries every registration, skipped guests included"
+
+# ---------------------------------------------------------------------------
+# A silent peer: a stopped home guest cannot be decided
+# ---------------------------------------------------------------------------
+write_conf; world
+WORLD_SSH_ALIVE="bravo-mgmt.example.net"; export WORLD_SSH_ALIVE
+: > "${WORLD_DIR}/hosted.bravo"
+# charlie is dead to the probe, so it is not asked and not silent. Make bravo
+# answer the probe but fail the question instead.
+cat > "${SHIM}/ssh" <<'EOF2'
+set -u
+prev=""; cur=""
+for a in "$@"; do prev=${cur}; cur=$a; done
+addr=${prev#*@}; cmd=${cur}
+printf '%s %s\n' "${addr}" "${cmd}" >> "${WORLD_DIR}/ssh.log"
+case " ${WORLD_SSH_ALIVE:-} " in *" ${addr} "*) ;; *) exit 255 ;; esac
+case "${cmd}" in "exit 0") exit 0 ;; *) exit 1 ;; esac
+EOF2
+run_backup
+t_is "${RC}" "1" "a guest that cannot be decided fails the run"
+t_like "${OUT}" "backup arc01: FAIL \(stopped at home and bravo did not answer: cannot tell whether it runs there\)" "and names the peer"
+t_like "${OUT}" "backup web01: ok" "the running guests still went"
+t_is "$( restic_calls | grep -c 'arc01/' )" "0" "and no stale copy of arc01 was sent under its name"
+t_like "$( cat "${SEANCE_BACKUP_METRICS}" )" 'seance_backup_last_rc[{]guest="arc01"[}] 1' "metrics record the failure"
+t_unlike "$( cat "${SEANCE_BACKUP_METRICS}" )" 'last_success_timestamp_seconds[{]guest="arc01"[}]' "and no success time for it"
+# restore the full ssh shim for what follows
+cat > "${SHIM}/ssh" <<'EOF2'
+set -u
+prev=""; cur=""
+for a in "$@"; do prev=${cur}; cur=$a; done
+addr=${prev#*@}; cmd=${cur}
+printf '%s %s\n' "${addr}" "${cmd}" >> "${WORLD_DIR}/ssh.log"
+case " ${WORLD_SSH_ALIVE:-} " in *" ${addr} "*) ;; *) exit 255 ;; esac
+case "${cmd}" in
+    "exit 0") exit 0 ;;
+    *"placement --hosted")
+        peer=${addr%%-*}; f="${WORLD_DIR}/hosted.${peer}"; n=0
+        if [ -f "${f}" ]; then cat "${f}"; n=$( wc -l < "${f}" | tr -d ' ' ); fi
+        printf 'placement: hosted %s guest(s)\n' "${n}"; exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF2
+chmod 0755 "${SHIM}/ssh"
+
+# ---------------------------------------------------------------------------
+# Hosted here for somebody else and running: ours. Stopped: in transit, theirs.
+# ---------------------------------------------------------------------------
+write_conf; world
+printf 'web01\tbravo\narc01\tcharlie\n' > "${SEANCE_STATE_DIR}/placement"
+run_backup
+t_like "${OUT}" "backup web01: ok \(running here\)" "a guest hosted here for bravo and RUNNING here is ours: the live data is here"
+t_like "${OUT}" "backup arc01: skip \(stopped here and hosted for charlie, which sends it\)" "a guest hosted here for charlie and stopped is in transit: charlie's"
+t_is "$( { [ -f "${WORLD_DIR}/ssh.log" ] && grep -c 'placement --hosted' "${WORLD_DIR}/ssh.log"; } || echo 0 )" "0" "and with no stopped home guest nobody was asked anything"
+
+# ---------------------------------------------------------------------------
+# A standalone node: every guest its own, nobody asked
+# ---------------------------------------------------------------------------
+CONF="${CONF_DIR}/standalone.conf"
+cat > "${CONF}" <<EOF2
+cadence=900
+standalone=yes
+node_alpha_nodename=alpha
+node_alpha_mgmt=alpha-mgmt.example.net
+backup_repo=sftp:backup@archive.example.net:archives/one
+backup_password_file=${PW}
+backup_node_paths=${CONF_DIR}
+EOF2
+conf_load "${CONF}" || { echo "the standalone configuration did not load" >&2; exit 2; }
+world
+run_backup
+t_is "${RC}" "0" "a standalone node's run exits 0"
+t_like "${OUT}" "backup arc01: ok \(stopped at home, standalone node\)" "a stopped guest is its own: there is nobody else"
+t_like "${OUT}" "backup: 3 ok, 0 failed, 0 skipped, node ok$" "all three guests sent"
+t_rc 1 "and no ssh at all: no probe, no hosted question" -- test -e "${WORLD_DIR}/ssh.log"
+t_is "$( restic_calls | grep -c 'stdin-filename' )" "4" "four streams reached restic: every dataset of the three guests"
+
+# ---------------------------------------------------------------------------
+# Dry run: says, asks nobody, sends nothing
+# ---------------------------------------------------------------------------
+write_conf; world
+run_backup --dry-run
+t_is "${RC}" "0" "a dry run exits 0"
+t_like "${OUT}" "backup arc01: would send \(stopped at home \(peer check skipped: dry run\)\)" "a dry run says the peer check did not happen"
+t_like "${OUT}" "would snapshot pool0/web01 and stream it as web01/root.zfs \(host seance, tags guest=web01 node=alpha\)" "and what it would stream"
+t_like "${OUT}" "would snapshot pool0/db01/dsk1.vhd and stream it as db01/dsk1.vhd.zfs" "every dataset, named as it will be stored"
+t_like "${OUT}" "backup: dry run, 3 guest\(s\) would be sent, 0 skipped, 0 cannot be decided; nothing was sent, no peer was asked$" "the summary says so"
+t_rc 1 "no ssh at all" -- test -e "${WORLD_DIR}/ssh.log"
+t_rc 1 "no restic at all" -- test -e "${WORLD_DIR}/restic.log"
+t_rc 1 "no zfs at all" -- test -e "${WORLD_DIR}/zfs.log"
+t_rc 1 "and no metrics written for a run that did nothing" -- test -e "${SEANCE_BACKUP_METRICS}"
+
+# ---------------------------------------------------------------------------
+# A node repository of its own, --node-only, --prune on both
+# ---------------------------------------------------------------------------
+write_conf "backup_node_repo=sftp:backup@archive.example.net:archives/site/nodes" "backup_node_password_file=${NPW}"; world
+run_backup --node-only --prune
+t_is "${RC}" "0" "node-only with prune exits 0"
+t_unlike "${OUT}" "backup web01" "node-only sends no guest"
+t_like "$( restic_calls | grep ' backup ' )" "^sftp:backup@archive.example.net:archives/site/nodes	" "the node step went to the NODE repository"
+t_is "$( grep -c "^${NPW}$" "${WORLD_DIR}/restic.pwfile" )" "$( grep -c 'archives/site/nodes' "${WORLD_DIR}/restic.log" )" "with the node password file, every time it was that repository"
+t_like "$( restic_calls | grep 'archives/site/nodes' | grep forget )" "forget --group-by host,paths,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 3 --prune$" "--prune forgets on the node repository with the default keeps"
+t_like "$( restic_calls | grep 'archives/site/cluster' | grep forget )" "forget --group-by host,paths,tags --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --keep-yearly 3 --prune$" "and on the guest repository"
+
+write_conf "backup_keep_daily=14" "backup_keep_yearly=0"; world
+run_backup --node-only --prune
+t_is "$( restic_calls | grep -c forget )" "1" "one repository, one forget"
+t_like "$( restic_calls | grep forget )" "keep-daily 14 --keep-weekly 4 --keep-monthly 12 --keep-yearly 0 --prune$" "with the configured keeps"
+
+# ---------------------------------------------------------------------------
+# Failures: restic, zfs send, the instant already taken, the lock
+# ---------------------------------------------------------------------------
+write_conf; world; WORLD_RESTIC=fail; export WORLD_RESTIC
+run_backup --guest web01
+t_is "${RC}" "1" "restic failing fails the run"
+t_like "${OUT}" "backup web01: FAIL \(see the log\)" "and the guest line says FAIL"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "restic backup of web01/root.zfs failed \(rc 1\): Fatal: unable to open repository" "with the stream's name and restic's last line in the log"
+
+write_conf; world; WORLD_ZFS_SEND=fail; export WORLD_ZFS_SEND
+run_backup --guest web01
+t_is "${RC}" "1" "a zfs send that fails behind a restic that succeeded is still a failure"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "zfs send pool0/web01@seance-alpha-.* failed \(rc 1\); what restic stored as web01/root.zfs is not a complete stream" "and says why that matters"
+
+write_conf; world; WORLD_ZFS_SEND="fail:pool0/db01@"; export WORLD_ZFS_SEND
+run_backup --guest db01
+t_is "${RC}" "1" "one failed dataset of a guest's tree fails the guest"
+t_like "${OUT}" "backup db01: FAIL" "named"
+t_like "$( restic_calls )" "stdin-filename db01/dsk1.vhd.zfs" "but the other dataset was still sent"
+t_is "$( grep -c '^stdin 4096 bytes' "${WORLD_DIR}/restic.log" )" "2" "both streams were attempted"
+t_like "$( cat "${SEANCE_BACKUP_METRICS}" )" 'seance_backup_last_rc[{]guest="db01"[}] 1' "and the metrics say which guest"
+
+write_conf; world; WORLD_ZFS_SNAP=exists; export WORLD_ZFS_SNAP
+run_backup --guest web01
+t_is "${RC}" "0" "an instant another tick already took is reused"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "already exists; another tick took this instant. Sending it." "and the log says so"
+
+write_conf; world
+mkdir -p "${SEANCE_RUN_DIR}/lock"
+lockf -k -t 0 "${SEANCE_RUN_DIR}/lock/backup" sleep 4 &
+HOLDER=$!
+sleep 1
+run_backup --guest web01 --unlocked
+wait "${HOLDER}" 2>/dev/null
+t_is "${RC}" "1" "a second run while one holds the lock exits 1"
+t_is "${OUT}" "backup: another run holds the lock on this node; nothing done" "and says so, once"
+
+write_conf; world
+run_backup --guest nosuch
+t_is "${RC}" "1" "naming a guest this node does not have is a failure"
+t_like "${OUT}" "backup nosuch: FAIL \(this node has no such guest\)" "named as such"
+
+t_done

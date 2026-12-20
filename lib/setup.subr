@@ -516,6 +516,7 @@ setup_wizard()
     setup_screen_fleet_ssh   || return $?
     setup_screen_fleet_extra || return $?
     setup_screen_fleet_carp  || return $?
+    setup_screen_fleet_backup || return $?
     setup_screen_nodes       || return $?
     setup_screen_guests      || return $?
     setup_screen_review       || return $?
@@ -793,11 +794,260 @@ setup_ask_auto()
     return 0
 }
 
+setup_ask_standalone()
+{
+    local _rc
+    # setup-answer: standalone
+    setup_dialog --title "Fleet defaults" --default-no \
+        --yesno "standalone: is this ONE node running seance for backup only -- no peers, never a failover? Yes writes standalone=yes and 'config --check' then insists on exactly one node; No (the default) leaves it unset." \
+        0 0
+    _rc=$?
+    case "${_rc}" in
+        0) setup_set standalone yes ;;
+        1) setup_unset standalone ;;
+        *) return "${_rc}" ;;
+    esac
+    return 0
+}
+
 setup_screen_fleet_carp()
 {
     setup_ask_carp_interface || return $?
     setup_ask_carp_pass      || return $?
     setup_ask_auto           || return $?
+    setup_ask_standalone     || return $?
+    return 0
+}
+
+# --- fleet: off-site backup (seance backup) ------------------------------
+
+setup_ask_backup_repo()
+{
+    local _v
+    # setup-answer: backup_repo
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_repo: the restic repository for guest images, in restic's notation (e.g. sftp:user@host:path). Leave blank for a site that does not run 'seance backup'." \
+        0 0 "$( setup_get backup_repo "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_repo "${_v}"
+    else
+        setup_unset backup_repo
+    fi
+}
+
+setup_ask_backup_password_file()
+{
+    local _v
+    # setup-answer: backup_password_file
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_password_file: the file restic reads the repository password from (0600). Required whenever backup_repo is set; the password itself never goes in the configuration." \
+        0 0 "$( setup_get backup_password_file "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_password_file "${_v}"
+    else
+        setup_unset backup_password_file
+    fi
+}
+
+setup_ask_backup_ssh_key()
+{
+    local _v
+    # setup-answer: backup_ssh_key
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_ssh_key: for an sftp repository, the ssh private key to reach it with. Leave blank for ssh's defaults." \
+        0 0 "$( setup_get backup_ssh_key "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_ssh_key "${_v}"
+    else
+        setup_unset backup_ssh_key
+    fi
+}
+
+setup_ask_backup_ssh_opts()
+{
+    local _v
+    # setup-answer: backup_ssh_opts
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_ssh_opts: extra ssh options for the sftp transport, verbatim (a known-hosts file, a port). Leave blank for none." \
+        0 0 "$( setup_get backup_ssh_opts "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_ssh_opts "${_v}"
+    else
+        setup_unset backup_ssh_opts
+    fi
+}
+
+setup_ask_backup_node_repo()
+{
+    local _v
+    # setup-answer: backup_node_repo
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_node_repo: a SEPARATE repository for this node's own configuration, every guest registration and the package list. Leave blank to use backup_repo for the node step too." \
+        0 0 "$( setup_get backup_node_repo "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_node_repo "${_v}"
+    else
+        setup_unset backup_node_repo
+    fi
+}
+
+setup_ask_backup_node_password_file()
+{
+    local _v
+    # setup-answer: backup_node_password_file
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_node_password_file: the password file for backup_node_repo. Required whenever backup_node_repo is set." \
+        0 0 "$( setup_get backup_node_password_file "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_node_password_file "${_v}"
+    else
+        setup_unset backup_node_password_file
+    fi
+}
+
+setup_ask_backup_node_ssh_key()
+{
+    local _v
+    # setup-answer: backup_node_ssh_key
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_node_ssh_key: the ssh key for backup_node_repo. Leave blank to use backup_ssh_key." \
+        0 0 "$( setup_get backup_node_ssh_key "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_node_ssh_key "${_v}"
+    else
+        setup_unset backup_node_ssh_key
+    fi
+}
+
+setup_ask_backup_node_ssh_opts()
+{
+    local _v
+    # setup-answer: backup_node_ssh_opts
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_node_ssh_opts: extra ssh options for backup_node_repo. Leave blank to use backup_ssh_opts." \
+        0 0 "$( setup_get backup_node_ssh_opts "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_node_ssh_opts "${_v}"
+    else
+        setup_unset backup_node_ssh_opts
+    fi
+}
+
+setup_ask_backup_restic()
+{
+    local _v
+    # setup-answer: backup_restic
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_restic: the restic binary. Default $( conf_default backup_restic )." \
+        0 0 "$( setup_get backup_restic "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_restic "${_v}"
+    else
+        setup_unset backup_restic
+    fi
+}
+
+setup_ask_backup_label()
+{
+    local _v
+    # setup-answer: backup_label
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_label: the name restic records as the host of every guest stream, the same on every node. Default $( conf_default backup_label )." \
+        0 0 "$( setup_get backup_label "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_label "${_v}"
+    else
+        setup_unset backup_label
+    fi
+}
+
+setup_ask_backup_node_paths()
+{
+    local _v
+    # setup-answer: backup_node_paths
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_node_paths: this node's own paths for the node step, space separated. Default: $( conf_default backup_node_paths )." \
+        0 0 "$( setup_get backup_node_paths "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_node_paths "${_v}"
+    else
+        setup_unset backup_node_paths
+    fi
+}
+
+setup_ask_backup_keep_daily()
+{
+    local _v
+    # setup-answer: backup_keep_daily
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_keep_daily: what 'seance backup --prune' keeps, daily. Default $( conf_default backup_keep_daily )." \
+        0 0 "$( setup_get backup_keep_daily "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_keep_daily "${_v}"
+    else
+        setup_unset backup_keep_daily
+    fi
+}
+
+setup_ask_backup_keep_weekly()
+{
+    local _v
+    # setup-answer: backup_keep_weekly
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_keep_weekly: weekly snapshots kept by --prune. Default $( conf_default backup_keep_weekly )." \
+        0 0 "$( setup_get backup_keep_weekly "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_keep_weekly "${_v}"
+    else
+        setup_unset backup_keep_weekly
+    fi
+}
+
+setup_ask_backup_keep_monthly()
+{
+    local _v
+    # setup-answer: backup_keep_monthly
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_keep_monthly: monthly snapshots kept by --prune. Default $( conf_default backup_keep_monthly )." \
+        0 0 "$( setup_get backup_keep_monthly "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_keep_monthly "${_v}"
+    else
+        setup_unset backup_keep_monthly
+    fi
+}
+
+setup_ask_backup_keep_yearly()
+{
+    local _v
+    # setup-answer: backup_keep_yearly
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_keep_yearly: yearly snapshots kept by --prune. Default $( conf_default backup_keep_yearly )." \
+        0 0 "$( setup_get backup_keep_yearly "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_keep_yearly "${_v}"
+    else
+        setup_unset backup_keep_yearly
+    fi
+}
+
+setup_screen_fleet_backup()
+{
+    setup_ask_backup_repo               || return $?
+    setup_ask_backup_password_file      || return $?
+    setup_ask_backup_ssh_key            || return $?
+    setup_ask_backup_ssh_opts           || return $?
+    setup_ask_backup_node_repo          || return $?
+    setup_ask_backup_node_password_file || return $?
+    setup_ask_backup_node_ssh_key       || return $?
+    setup_ask_backup_node_ssh_opts      || return $?
+    setup_ask_backup_restic             || return $?
+    setup_ask_backup_label              || return $?
+    setup_ask_backup_node_paths         || return $?
+    setup_ask_backup_keep_daily         || return $?
+    setup_ask_backup_keep_weekly        || return $?
+    setup_ask_backup_keep_monthly       || return $?
+    setup_ask_backup_keep_yearly        || return $?
     return 0
 }
 
@@ -1106,6 +1356,21 @@ setup_ask_guest_heir2()
     fi
 }
 
+setup_ask_guest_backup()
+{
+    local _g _v
+    _g=$1
+    # setup-answer: guest:backup
+    _v=$( setup_dialog --title "Guest ${_g}" --inputbox \
+        "guest_${_g}_backup: 'no' leaves ${_g} out of 'seance backup'. Leave blank to inherit the default, which is yes." \
+        0 0 "$( setup_get "guest_${_g}_backup" "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set "guest_${_g}_backup" "${_v}"
+    else
+        setup_unset "guest_${_g}_backup"
+    fi
+}
+
 setup_screen_guests()
 {
     local _g _more
@@ -1118,6 +1383,7 @@ setup_screen_guests()
         setup_ask_guest_staleness_max "${_g}" || return $?
         setup_ask_guest_heir "${_g}"          || return $?
         setup_ask_guest_heir2 "${_g}"         || return $?
+        setup_ask_guest_backup "${_g}"        || return $?
         setup_ask_names "${_g}"               || return $?
 
         # setup-nodata: flow control only -- loop back for another guest, or

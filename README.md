@@ -14,7 +14,7 @@ the implementation brief is in `HANDOFF.md`. Installing it is
 `docs/INSTALL.md`, step by step, with the CBSD source citations behind each
 step.
 
-## Status: M5 — v0.6.0
+## Status: M5 — v0.7.0
 
 Everything the design describes is implemented and tested at every tier the
 harness has. Layer 1 is live: `repl` snapshots, sends and prunes; `status` is
@@ -997,6 +997,83 @@ s by default, `--ttl` to change it) so that the reboot that follows is not read
 as a death by any armed heir. Afterwards: `seance release-node <home>`, then
 `seance failback <guest>` for each guest, as always.
 
+### seance backup
+
+Off-site backups with [restic](https://restic.net/), **run by the hypervisor,
+not by the guests**. A guest's disks are datasets this node already snapshots
+for replication, so one verb on each node covers every guest it has: stopped
+ones, ones nobody may enter, ones created yesterday. A restore is a whole
+guest back on any node that has the platform.
+
+```sh
+seance backup --dry-run          # what this node would send, and why; asks no peer
+seance backup                    # every guest that is this node's to send, then the node step
+seance backup --guest web01      # one guest, then the node step
+seance backup --node-only        # the node step alone
+seance backup --prune            # ...and apply the keep policy to both repositories
+```
+
+**A standalone node.** A hypervisor outside any fleet can still run this
+verb: `standalone=yes` with exactly one node. Every guest there is its own,
+nobody is asked, and the failover verbs refuse rather than probe nothing.
+
+**The home uploads.** A guest is this node's to back up when it **runs here**
+(the live data is here, wherever its home is), or when it is at home here,
+stopped, and no living peer runs it. A replica never uploads. A stopped home
+guest whose peer did not answer is a **FAIL** for that guest and not a quiet
+upload: an unanswered living peer is not evidence of anything, and a stale
+copy sent under the same name is exactly what a later `restic dump latest`
+would hand back as the current one. `guest_<g>_backup=no` leaves a guest out.
+
+**What is sent.** Per guest, one recursive snapshot in this node's own
+lineage (`@seance-<self>-<ts>`, so `repl`'s retention governs it), then one
+**plain full stream per dataset** of the guest's tree, `zfs send -c -p`
+into `restic backup --stdin`, named `<guest>/root.zfs` for the root and
+`<guest>/<child>.zfs` for each child (a `/` inside a child's path becomes
+`__`), with `backup_label` as restic's host and tags `guest=<g>`
+`node=<self>`; then the guest's registration directory. Never a replication
+package (`-R`): that carries every retained snapshot up to the named one,
+which for a guest that rewrites most of its disk every day is days of churn
+resent nightly. A guest is ok only when every one of its streams is; a
+failed stream marks it FAIL and the rest are still sent, so the log and the
+metrics say which piece is missing. Then the **node
+step**: `backup_node_paths`, the registration of every guest this node has,
+and the installed package list, into `backup_node_repo` when one is
+configured (so a hypervisor can be rebuilt from that repository alone) or
+into `backup_repo` when not. The repository password is never read into a
+variable and never on an argument list; restic takes it from its own
+password file.
+
+**Retention** is restic's and runs only with `--prune`: `backup_keep_daily`
+and friends, grouped by host, paths and tags so each guest is its own series,
+then a prune. Forget and prune take restic's exclusive lock, so a site runs
+`--prune` from one node once a week rather than from every node after every
+run. One run per node at a time; a second says so and exits 1.
+
+**Metrics.** When `/var/db/node_exporter/textfile/` exists the run writes
+`seance-backup.prom` there: the time of the last run, and per guest (and
+`_node`) the last exit status and the time of the last success. An alert on
+a success older than a day is the whole monitoring story.
+
+**Restore**, a guest `web01` onto a node that has the platform and the same
+repository configured:
+
+```sh
+restic snapshots --tag guest=web01                      # pick one; latest by default
+restic ls latest --tag guest=web01 /web01               # root.zfs, dsk1.vhd.zfs, ...
+restic dump latest /web01/root.zfs     | zfs receive -F <pool>/web01
+restic dump latest /web01/dsk1.vhd.zfs | zfs receive -F <pool>/web01/dsk1.vhd
+restic restore latest --tag guest=web01 --include '<registration dir>' --target /
+```
+
+The root first, then each child under it, one `zfs receive -F` per stream
+(`-p` on the send means each comes back with its properties); a child whose
+name carries `__` was a path, so `a__b.zfs` receives into `<pool>/web01/a/b`.
+Then register it the way `promote` does from a replica, and start it. For a
+node: reinstall the base system, `restic restore latest --host <node> --target /`
+from the node repository, and the guests come back from the guest repository
+as above.
+
 ### seance release-node
 
 The other half of `hold-node`: lift the hold on every node. Same fan-out, same
@@ -1158,6 +1235,22 @@ the real one differs.
 | `carp_interface` | unset | | | the interface the vhids run on. Required as soon as any node carries a vhid, or is armed to succeed one |
 | `carp_pass` | unset | | | the CARP shared secret. Unset means unauthenticated advertisements, which `verify` warns about |
 | `auto` | 0 | 0–1 | | whether this fleet may promote without a human at all. One of the two switches; the other is per node |
+| `standalone` | no | yes/no | | this is ONE node running seance for backup only, with no peers and no failover. `config --check` then insists on exactly one node; `backup` treats every guest here as its own; the failover verbs refuse with "standalone node: not applicable" |
+| `backup_repo` | unset | | | the restic repository guest images go to, in restic's notation. Unset means `seance backup` refuses to run; nothing else cares |
+| `backup_password_file` | unset | | | the file restic reads that repository's password from. Required with `backup_repo`; the password is never in the configuration |
+| `backup_ssh_key` | unset | | | for an sftp repository, the ssh key restic reaches it with |
+| `backup_ssh_opts` | unset | | | extra ssh options for that transport, verbatim |
+| `backup_node_repo` | unset | | | a separate repository for the node step. Unset means the node step uses `backup_repo` |
+| `backup_node_password_file` | unset | | | its password file. Required with `backup_node_repo` |
+| `backup_node_ssh_key` | the guest key | | | its ssh key |
+| `backup_node_ssh_opts` | the guest options | | | its ssh options |
+| `backup_restic` | restic | | | the restic binary |
+| `backup_label` | seance | | | what restic records as the host of every guest stream, the same on every node, so one guest is one series however many nodes send it over time |
+| `backup_node_paths` | /etc /usr/local/etc /boot/loader.conf /var/cron/tabs | | | the node's own paths for the node step. A path absent on a node is left out with a warning |
+| `backup_keep_daily` | 7 | 0–3650 | | what `--prune` keeps, per series |
+| `backup_keep_weekly` | 4 | 0–520 | | |
+| `backup_keep_monthly` | 12 | 0–1200 | | |
+| `backup_keep_yearly` | 3 | 0–100 | | |
 
 ### Per-node fields
 
@@ -1179,9 +1272,10 @@ Written as `node_<key>_<field>`:
 
 ### Per-guest overrides
 
-Written as `guest_<key>_<field>`, and only four fields: `cadence`,
-`staleness_max`, `heir` and `heir2`, for guests that want something different
-from the fleet. A guest that names its own heir replaces its home node's
+Written as `guest_<key>_<field>`, and only five fields: `cadence`,
+`staleness_max`, `heir`, `heir2` and `backup`, for guests that want something
+different from the fleet. `backup` is `yes` or `no`, default yes: `no` leaves
+the guest out of `seance backup`. A guest that names its own heir replaces its home node's
 succession **entirely**: naming a first heir means the succession has been
 thought about, and quietly appending the node's second heir behind it would
 restore the arrangement the override was written to escape. A second heir
@@ -1189,6 +1283,8 @@ without a first is therefore an error and not a half-override.
 
 ### What `config --check` refuses, beyond the ranges above
 
+- a fleet of one node without `standalone=yes`, and `standalone=yes` with more
+  than one node;
 - `staleness_max` below `cadence` (every replica would be stale at birth), and
   `retention_hourly` below `retention_recent` (the hourly rung would be
   unreachable);

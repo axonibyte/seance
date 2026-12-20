@@ -78,6 +78,59 @@
 # guest data, which is why no pool name is written down anywhere in seance.
 #standby_root=mypool/standby
 
+# A node that runs seance FOR BACKUP ONLY: one node, no peers, never a
+# failover. With standalone=yes, 'config --check' insists on exactly one node,
+# 'seance backup' treats every guest here as its own (there is nobody to ask),
+# and every failover-shaped verb (repl, status, verify, promote, failback,
+# evacuate, hold-node, release-node, gate, placement --remote) refuses with
+# "standalone node: not applicable". Default no.
+#standalone=no
+
+# ---------------------------------------------------------------------------
+# Off-site backups (seance backup). Nothing here is required: a site that does
+# not run `seance backup` leaves all of it unset. See README, "seance backup".
+# ---------------------------------------------------------------------------
+
+# The restic repository for guest images, in restic's own notation, and the
+# file restic reads the repository password from (0600, root). The password is
+# never in this file and never on a command line.
+#backup_repo=sftp:backup@archive.example.net:archives/site/cluster
+#backup_password_file=/usr/local/etc/seance/backup.pass
+
+# For an sftp repository: the ssh key to reach it with, and extra ssh options
+# (a known-hosts file, a port), handed to restic as its sftp command. Unset
+# means ssh's own defaults for root.
+#backup_ssh_key=/usr/local/etc/seance/backup_ed25519
+#backup_ssh_opts=-o UserKnownHostsFile=/usr/local/etc/seance/backup_known_hosts
+
+# A SEPARATE repository for the node's own configuration, the registration of
+# every guest and the package list, so that a hypervisor can be rebuilt from
+# this one alone. Unset means the node step uses backup_repo. Naming a node
+# repository requires naming its password file; the key and options default
+# to the guest ones.
+#backup_node_repo=sftp:backup@archive.example.net:archives/site/nodes
+#backup_node_password_file=/usr/local/etc/seance/backup-node.pass
+#backup_node_ssh_key=/usr/local/etc/seance/backup_ed25519
+#backup_node_ssh_opts=-o UserKnownHostsFile=/usr/local/etc/seance/backup_known_hosts
+
+# The restic binary, and the name restic records as the "host" of every guest
+# stream -- the same label on every node, so a guest sent by its home today
+# and by its heir after a promotion is one series.
+#backup_restic=restic
+#backup_label=seance
+
+# The node's own paths for the node step, space separated. A path that does
+# not exist on a node is left out with a warning, not an error.
+#backup_node_paths=/etc /usr/local/etc /boot/loader.conf /var/cron/tabs
+
+# What `seance backup --prune` keeps, per guest and for the node step. These
+# are restic's keep rules; the defaults match a seven-day, four-week,
+# twelve-month, three-year ladder.
+#backup_keep_daily=7
+#backup_keep_weekly=4
+#backup_keep_monthly=12
+#backup_keep_yearly=3
+
 # A command run for every notification: the subject arrives as $1 and the body
 # on stdin. Its exit status is logged and is never fatal -- a promotion must
 # not die because mail did. Unset means syslog only, which is the default and
@@ -244,3 +297,7 @@ node_charlie_heir2=bravo
 #guest_db01_staleness_max=900
 #guest_db01_heir=charlie
 #guest_db01_heir2=bravo
+
+# A guest nobody wants backed up -- scratch, a build runner, a copy of
+# something that lives elsewhere -- opts out. The default is yes.
+#guest_scratch01_backup=no

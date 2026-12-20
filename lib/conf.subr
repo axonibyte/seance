@@ -41,9 +41,9 @@
 # from this source text rather than from a re-export, so that the guard is
 # asserting against the definition and not against a copy of it. The order of
 # CONF_FLEET_KEYS is also conf_dump's order.
-CONF_FLEET_KEYS="cadence retention_recent retention_hourly staleness_max skew_tolerance debounce fence_timeout ssh_user ssh_port ssh_extra_opts standby_root notify_cmd witness carp_interface carp_pass auto"
+CONF_FLEET_KEYS="cadence retention_recent retention_hourly staleness_max skew_tolerance debounce fence_timeout ssh_user ssh_port ssh_extra_opts standby_root notify_cmd witness carp_interface carp_pass auto standalone backup_repo backup_password_file backup_ssh_key backup_ssh_opts backup_node_repo backup_node_password_file backup_node_ssh_key backup_node_ssh_opts backup_restic backup_label backup_node_paths backup_keep_daily backup_keep_weekly backup_keep_monthly backup_keep_yearly"
 CONF_NODE_KEYS="nodename mgmt heir heir2 fence_driver fence_target standby_root vhid vhid_ip auto_promote carp_interface"
-CONF_GUEST_KEYS="cadence staleness_max heir heir2"
+CONF_GUEST_KEYS="cadence staleness_max heir heir2 backup"
 
 # Fleet keys whose value is computed from other configuration when unset.
 CONF_DERIVED_KEYS="staleness_max"
@@ -66,6 +66,14 @@ fence_timeout=60
 ssh_user=root
 ssh_port=22
 auto=0
+standalone=no
+backup_restic=restic
+backup_label=seance
+backup_node_paths=/etc /usr/local/etc /boot/loader.conf /var/cron/tabs
+backup_keep_daily=7
+backup_keep_weekly=4
+backup_keep_monthly=12
+backup_keep_yearly=3
 "
 
 # Sanity ranges for conf_check: "<key> <min> <max>", inclusive.
@@ -84,6 +92,10 @@ debounce 0 3600
 fence_timeout 1 3600
 ssh_port 1 65535
 auto 0 1
+backup_keep_daily 0 3650
+backup_keep_weekly 0 520
+backup_keep_monthly 0 1200
+backup_keep_yearly 0 100
 "
 
 # The CARP virtual host ID range. carp(4): "the administrator needs to
@@ -538,6 +550,12 @@ conf_node_count()
     printf '%s\n' "$#"
 }
 
+# conf_standalone  -- rc 0 when this fleet is one backup-only node.
+conf_standalone()
+{
+    [ "$( conf_effective standalone )" = yes ]
+}
+
 # conf_self_key <nodename>
 #
 # Print the config node key whose node_<key>_nodename is <nodename>. rc 1 if no
@@ -952,6 +970,51 @@ _conf_check_guest()
         "$( conf_get "guest_${_g}_heir" "" )" \
         "$( conf_get "guest_${_g}_heir2" "" )" \
         "${CONF_NODE_ORDER}"
+
+    if conf_has "guest_${_g}_backup"; then
+        case "$( conf_get "guest_${_g}_backup" "" )" in
+            yes|no) ;;
+            *) _conf_problem "guest ${_g}: backup must be yes or no" ;;
+        esac
+    fi
+}
+
+# _conf_check_backup
+#
+# The off-site backup settings (lib/backup.subr). None is required: a site
+# that does not back up is a valid site, and `seance backup` says what is
+# missing when it is asked to run without a repository. What IS checked is
+# the shape of whatever is set, and one dependency: a node repository of its
+# own needs its own password file, because the guest one would otherwise be
+# reused silently -- which is the opposite of what naming a second repository
+# asks for.
+_conf_check_backup()
+{
+    local _k
+
+    _conf_int_in_range backup_keep_daily "backup_keep_daily"
+    _conf_int_in_range backup_keep_weekly "backup_keep_weekly"
+    _conf_int_in_range backup_keep_monthly "backup_keep_monthly"
+    _conf_int_in_range backup_keep_yearly "backup_keep_yearly"
+
+    for _k in backup_repo backup_password_file backup_ssh_key backup_node_repo \
+              backup_node_password_file backup_node_ssh_key backup_restic backup_label; do
+        if conf_has "${_k}" && ! _conf_word_ok "$( conf_get "${_k}" "" )"; then
+            _conf_problem "${_k} must be a single non-empty word"
+        fi
+    done
+
+    if conf_has backup_node_paths && [ -z "$( conf_get backup_node_paths "" )" ]; then
+        _conf_problem "backup_node_paths is set to nothing: remove the line to mean the default"
+    fi
+
+    if conf_has backup_repo && ! conf_has backup_password_file; then
+        _conf_problem "backup_repo is set without backup_password_file: restic reads the repository password from a file, never from the configuration"
+    fi
+
+    if conf_has backup_node_repo && ! conf_has backup_node_password_file; then
+        _conf_problem "backup_node_repo is set without backup_node_password_file: a repository of its own needs a password file of its own"
+    fi
 }
 
 # _conf_check_auto_overrides
@@ -1044,10 +1107,22 @@ conf_check()
 
     _count=$( conf_node_count )
 
+    # A standalone node runs seance for backup only: it has no peers and never
+    # fails over. It is exactly one node -- zero is still nothing, and two or
+    # more with standalone=yes is a contradiction, not a fleet that happens to
+    # have opted out of failover.
+    case "$( conf_effective standalone )" in
+        yes|no) ;;
+        *) _conf_problem "standalone must be yes or no" ;;
+    esac
+
     if [ "${_count}" -eq 0 ]; then
         _conf_problem "no nodes are configured: seance needs at least two, each with a nodename and a mgmt address"
+    elif [ "$( conf_effective standalone )" = yes ]; then
+        [ "${_count}" -eq 1 ] ||
+            _conf_problem "standalone=yes with ${_count} nodes: a standalone node has no peers; remove the setting or the other nodes"
     elif [ "${_count}" -eq 1 ]; then
-        _conf_problem "only one node is configured: a witness-less cluster of one is not a cluster"
+        _conf_problem "only one node is configured: a witness-less cluster of one is not a cluster (a backup-only node says standalone=yes)"
     fi
 
     _conf_int_in_range cadence "cadence"
@@ -1096,6 +1171,8 @@ conf_check()
     if conf_has carp_pass && ! _conf_word_ok "$( conf_get carp_pass "" )"; then
         _conf_problem "carp_pass must be a single non-empty word"
     fi
+
+    _conf_check_backup
 
     # shellcheck disable=SC2086
     #   Deliberate word splitting: node keys are [a-z0-9]+ by conf_classify.

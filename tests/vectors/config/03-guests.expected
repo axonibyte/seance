@@ -14,6 +14,22 @@ fleet unset witness
 fleet unset carp_interface
 fleet unset carp_pass
 fleet default auto 0
+fleet default standalone no
+fleet unset backup_repo
+fleet unset backup_password_file
+fleet unset backup_ssh_key
+fleet unset backup_ssh_opts
+fleet unset backup_node_repo
+fleet unset backup_node_password_file
+fleet unset backup_node_ssh_key
+fleet unset backup_node_ssh_opts
+fleet default backup_restic restic
+fleet default backup_label seance
+fleet default backup_node_paths /etc /usr/local/etc /boot/loader.conf /var/cron/tabs
+fleet default backup_keep_daily 7
+fleet default backup_keep_weekly 4
+fleet default backup_keep_monthly 12
+fleet default backup_keep_yearly 3
 node alpha nodename alpha.example.net
 node alpha mgmt alpha-mgmt.example.net
 node alpha heir bravo
@@ -30,11 +46,14 @@ guest db01 override cadence 300
 guest db01 inherited staleness_max 900
 guest db01 unset heir
 guest db01 unset heir2
+guest db01 unset backup
 guest bulk01 override cadence 3600
 guest bulk01 override staleness_max 14400
 guest bulk01 unset heir
 guest bulk01 unset heir2
+guest bulk01 unset backup
 guest web01 inherited cadence 900
 guest web01 inherited staleness_max 2700
 guest web01 override heir charlie
 guest web01 override heir2 bravo
+guest web01 unset backup

@@ -133,6 +133,8 @@ readonly SEANCE_ROOT
 . "${SEANCE_ROOT}/lib/hold.subr"
 # shellcheck source=../lib/evacuate.subr
 . "${SEANCE_ROOT}/lib/evacuate.subr"
+# shellcheck source=../lib/backup.subr
+. "${SEANCE_ROOT}/lib/backup.subr"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../lib/promote.subr
 . "${SEANCE_ROOT}/lib/promote.subr"
@@ -241,6 +243,17 @@ Verbs:
                      Refuses unless verify is clean here and on the target
                      and the target's replica is fresh. failback brings the
                      guests home afterwards
+  backup [--guest <g>] [--dry-run] [--prune] [--node-only] [--locked]
+                     off-site backup with restic, run on each node: every
+                     guest that runs here, or is at home here and stopped
+                     with no living peer running it, is snapshotted and
+                     streamed as <guest>.zfs into backup_repo, with its
+                     registration; the node's own configuration, every
+                     registration and the package list go to backup_node_repo
+                     (or backup_repo when unset). --prune applies the keep
+                     policy to both repositories; run it from one node only.
+                     One run per node at a time. --locked is internal: it is
+                     how a run re-enters itself under the lock
   config [--check] [--file <path>]
                      print the effective configuration; --check validates it
                      and prints one line per problem
@@ -287,6 +300,19 @@ seance_load_conf()
     }
 }
 
+# seance_require_fleet <verb>
+#
+# The failover-shaped verbs have nothing to do on a standalone node: there is
+# no peer to replicate to, probe, hold, promote from or fail back to, and
+# running them would mean probing nothing and inventing a verdict. Refused
+# with rc 2 after the configuration is loaded, so a typo in standalone= is
+# still caught by conf_check first.
+seance_require_fleet()
+{
+    conf_standalone || return 0
+    seance_die 2 "${1:?}: standalone node: not applicable (standalone=yes: this node runs seance for backup only and has no peers)"
+}
+
 # seance_repl [--guest <g>] [--peer <p>] [--dry-run] [--now] [--locked]
 #
 # --now      ignore the per-guest cadence gate and tick regardless. cron does
@@ -328,6 +354,7 @@ seance_repl()
     done
 
     seance_load_conf
+    seance_require_fleet repl
     seance_adapter_init
     seance_tmp_init
 
@@ -350,6 +377,7 @@ seance_status()
     done
 
     seance_load_conf
+    seance_require_fleet status
     seance_adapter_init
     seance_tmp_init
 
@@ -386,6 +414,7 @@ seance_verify()
     done
 
     seance_load_conf
+    seance_require_fleet verify
 
     if [ -n "${_render}" ]; then
         case "${_render}" in
@@ -522,6 +551,7 @@ seance_promote()
     fi
 
     seance_load_conf
+    seance_require_fleet promote
     seance_adapter_init
     seance_tmp_init
 
@@ -538,6 +568,7 @@ seance_promote_event()
         seance_die 2 "promote-event: usage: seance promote-event <vhid>@<ifname>"
 
     seance_load_conf
+    seance_require_fleet promote-event
     seance_adapter_init
     seance_tmp_init
 
@@ -569,6 +600,7 @@ seance_failback()
         seance_die 2 "failback: which guest? usage: seance failback <guest>"
 
     seance_load_conf
+    seance_require_fleet failback
     seance_adapter_init
     seance_tmp_init
 
@@ -586,6 +618,7 @@ seance_failback_assist()
         seance_die 2 "failback-assist: usage: seance failback-assist <guest> <stop|start|snapshot|unregister|release|migrate-schema>"
 
     seance_load_conf
+    seance_require_fleet failback-assist
     seance_adapter_init
     seance_tmp_init
 
@@ -614,6 +647,7 @@ seance_gate()
     done
 
     seance_load_conf
+    seance_require_fleet gate
     seance_adapter_init
     seance_tmp_init
 
@@ -638,6 +672,7 @@ seance_placement()
     done
 
     seance_load_conf
+    [ "${_remote}" -eq 0 ] || seance_require_fleet "placement --remote"
     seance_tmp_init
 
     # The LOCAL answer deliberately needs no adapter: this is the verb every
@@ -684,6 +719,7 @@ seance_hold_node()
     [ "${_ttl}" -gt 0 ] || seance_die 2 "${_op}: --ttl must be positive"
 
     seance_load_conf
+    if [ "${_op}" = set ]; then seance_require_fleet hold-node; else seance_require_fleet release-node; fi
     seance_tmp_init
     conf_has "node_${_node}_nodename" || seance_die 2 "${_op}: no node called \"${_node}\" in the configuration"
     _self=$( seance_self_key ) || seance_die 2 "${_op}: this node is not in its own configuration"
@@ -729,10 +765,40 @@ seance_evacuate()
     case "${_ttl}" in ''|*[!0123456789]*) seance_die 2 "evacuate: --ttl wants whole seconds, got [${_ttl}]" ;; esac
 
     seance_load_conf
+    seance_require_fleet evacuate
     seance_adapter_init
     seance_tmp_init
 
     evacuate_run "${_guest}" "${_to}" "${_dry}" "${_ttl}"
+}
+
+# seance_backup [--guest <g>] [--dry-run] [--prune] [--node-only] [--locked]
+seance_backup()
+{
+    local _guest _dry _prune _node_only _locked
+
+    _guest=""; _dry=0; _prune=0; _node_only=0; _locked=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --guest)     shift; _guest=${1:-} ;;
+            --guest=*)   _guest=${1#--guest=} ;;
+            --dry-run)   _dry=1 ;;
+            --prune)     _prune=1 ;;
+            --node-only) _node_only=1 ;;
+            --locked)    _locked=1 ;;
+            *) seance_die 2 "backup: unknown argument: $1" ;;
+        esac
+        shift
+    done
+    if [ -n "${_guest}" ] && [ "${_node_only}" -eq 1 ]; then
+        seance_die 2 "backup: --guest and --node-only name different work; pick one"
+    fi
+
+    seance_load_conf
+    seance_adapter_init
+    seance_tmp_init
+
+    backup_run "${_guest}" "${_dry}" "${_prune}" "${_node_only}" "${_locked}"
 }
 
 # seance_setup [--non-interactive] [--set key=value]... [--out <file>]
@@ -1009,6 +1075,10 @@ case "${_verb}" in
         ;;
     evacuate)
         seance_evacuate "$@"
+        exit $?
+        ;;
+    backup)
+        seance_backup "$@"
         exit $?
         ;;
     config)

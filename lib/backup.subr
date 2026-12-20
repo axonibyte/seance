@@ -1,0 +1,706 @@
+# seance -- off-site backups of guest images and node configuration (restic).
+#
+# Sourced by seance, never executed. The hypervisor backs up its guests, not
+# the guests themselves: a guest's disks are datasets this node already
+# snapshots for replication, so one tool on each node covers every guest --
+# stopped ones, ones nobody may enter, ones created yesterday -- and a restore
+# is a whole guest back on any node that has the platform. Databases inside a
+# guest still want their own dump before the window; that is the guest's cron,
+# not this file's.
+#
+# A STANDALONE NODE (standalone=yes, one node, no peers) is the one place
+# seance runs for backup alone: every guest here is its own, nobody is asked,
+# and every failover-shaped verb refuses.
+#
+# THE HOME UPLOADS. A guest is this node's to back up when it RUNS here (the
+# live data is here, wherever home is), or when it is at home here, stopped,
+# and no living peer hosts a running copy. A replica never uploads: it is a
+# copy of what the home already sent, and two nodes streaming one guest into
+# one repository would not corrupt anything but would say two different things
+# about which copy is current. An unanswered living peer is not evidence of
+# anything (design §5): a stopped home guest whose peer cannot be asked is a
+# FAIL for that guest, never a quiet upload of what may be a stale copy that a
+# later `restic dump latest` would then hand back as the current one.
+#
+# TWO REPOSITORIES, OR ONE. Guest images go to backup_repo. The node's own
+# configuration -- its config paths, the registration of every guest it has,
+# and its installed package list -- goes to backup_node_repo when that is set,
+# so that a hypervisor can be rebuilt from the node repository alone and then
+# pull its guests from the other; unset, the node step uses the guest
+# repository and a one-repository site keeps working.
+#
+# WHAT RESTIC SEES. One PLAIN full stream per dataset of the guest's tree,
+# `zfs send -c -p <dataset>@<snapshot>` into `restic backup --stdin`, named
+# <guest>/root.zfs and <guest>/<child>.zfs, with the backup label as restic's
+# host so that the same guest sent by two nodes over time is one series, and
+# tagged guest=<g> node=<self> so that WHICH node sent each snapshot is still
+# on record. Never a replication package (-R): it carries every retained
+# snapshot up to the named one, days of churn resent nightly. The snapshot is taken in this node's own
+# lineage grammar (@seance-<self>-<ts>) so that repl's retention governs it
+# like any other; nothing here destroys a snapshot. The repository password is
+# never read into a variable and never on an argument list: restic reads it
+# from RESTIC_PASSWORD_FILE itself.
+#
+# RETENTION is restic's, applied only when asked (--prune): keep-daily,
+# keep-weekly, keep-monthly, keep-yearly from the configuration, defaults
+# 7/4/12/3, grouped by host, paths and tags so that each guest is its own
+# series. Forget and prune take restic's exclusive lock, so a site runs
+# --prune from one node, once, rather than from every node after every run.
+#
+# ONE RUN AT A TIME per node, under lockf(1) in a fresh dispatcher (D-62) --
+# the pattern repl uses. A second run says so and exits 1.
+#
+# shellcheck shell=sh
+# shellcheck disable=SC3043
+#   'local' is not in POSIX sh but is implemented by FreeBSD /bin/sh (sh(1),
+#   "local"); seance targets FreeBSD sh and nothing else (handoff §5).
+
+BACKUP_TAB=$( printf '\t.' ); BACKUP_TAB=${BACKUP_TAB%.}
+
+# The exit status lockf(1) hands back when the lock is held (sysexits(3)
+# EX_TEMPFAIL), the same one repl reads.
+BACKUP_RC_LOCKED=75
+
+# Where the metrics land for node_exporter's textfile collector, when that
+# directory exists. The file is replaced atomically and only after a run
+# completed, so a scraper never reads half a verdict.
+BACKUP_METRICS_DEFAULT=/var/db/node_exporter/textfile/seance-backup.prom
+
+# Set by backup_run for the run: the restic binary and, when the repository
+# is sftp with a key or options configured, the ssh command restic must use.
+BACKUP_RESTIC=restic
+BACKUP_SFTP_CMD=""
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+# backup_repo_env <which: guest|node>
+#
+# Point restic at one of the two repositories by exporting RESTIC_REPOSITORY
+# and RESTIC_PASSWORD_FILE and setting BACKUP_SFTP_CMD (the sftp transport,
+# when a key or options are configured). The node repository falls back to the guest
+# one field by field, so that setting backup_node_repo alone reuses the guest
+# password file and key -- which is wrong for a site that wants them apart, so
+# conf_check insists on a node password file whenever a node repository is
+# named.
+#
+# rc 2 when the guest repository is not configured at all: there is nothing to
+# back up INTO, and that is a contract error for this verb, not a config
+# --check problem (a site that does not back up is allowed to exist).
+backup_repo_env()
+{
+    local _which _repo _pw _key _opts _user_host
+
+    _which=${1:-guest}
+
+    _repo=$( conf_effective backup_repo ) || _repo=""
+    _pw=$( conf_effective backup_password_file ) || _pw=""
+    _key=$( conf_effective backup_ssh_key ) || _key=""
+    _opts=$( conf_effective backup_ssh_opts ) || _opts=""
+
+    if [ "${_which}" = node ]; then
+        if conf_has backup_node_repo; then
+            _repo=$( conf_get backup_node_repo "" )
+            _pw=$( conf_get backup_node_password_file "${_pw}" )
+            _key=$( conf_get backup_node_ssh_key "${_key}" )
+            _opts=$( conf_get backup_node_ssh_opts "${_opts}" )
+        fi
+    fi
+
+    if [ -z "${_repo}" ]; then
+        seance_log err "backup: backup_repo is not set: there is no repository to back up into"
+        return 2
+    fi
+    if [ -z "${_pw}" ]; then
+        seance_log err "backup: backup_password_file is not set: restic needs the repository password from a file"
+        return 2
+    fi
+
+    RESTIC_REPOSITORY=${_repo}
+    RESTIC_PASSWORD_FILE=${_pw}
+    export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE
+
+    BACKUP_SFTP_CMD=""
+    case "${_repo}" in
+        sftp:*)
+            if [ -n "${_key}" ] || [ -n "${_opts}" ]; then
+                # restic documents the form sftp:user@host:/path, so the ssh
+                # target is what sits between the scheme and the first ':'.
+                _user_host=${_repo#sftp:}
+                _user_host=${_user_host%%:*}
+                BACKUP_SFTP_CMD="ssh${_key:+ -i ${_key}}${_opts:+ ${_opts}} ${_user_host} -s sftp"
+            fi
+            ;;
+    esac
+
+    return 0
+}
+
+# backup_keep  -- the four --keep-* arguments, from the configuration.
+backup_keep()
+{
+    printf -- '--keep-daily %s --keep-weekly %s --keep-monthly %s --keep-yearly %s\n' \
+        "$( conf_effective backup_keep_daily )" \
+        "$( conf_effective backup_keep_weekly )" \
+        "$( conf_effective backup_keep_monthly )" \
+        "$( conf_effective backup_keep_yearly )"
+}
+
+# backup_guest_enabled <guest>  -- rc 0 unless the guest says backup=no.
+backup_guest_enabled()
+{
+    [ "$( conf_get "guest_${1:?}_backup" yes )" != "no" ]
+}
+
+# backup_restic <args...>
+#
+# Run restic with the transport for the repository currently in the
+# environment. The sftp command is ONE argument to restic, spaces and all,
+# which is why it is not kept as a word-split option list.
+backup_restic()
+{
+    if [ -n "${BACKUP_SFTP_CMD}" ]; then
+        "${BACKUP_RESTIC}" -o "sftp.command=${BACKUP_SFTP_CMD}" "$@"
+    else
+        "${BACKUP_RESTIC}" "$@"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Selection
+# ---------------------------------------------------------------------------
+
+# backup_peers_alive  -- the configured peers that answer an ssh probe.
+backup_peers_alive()
+{
+    local _self _peer _addr _live
+
+    _self=$( seance_self_key ) || return 2
+    _live=""
+    for _peer in $( conf_nodes ); do
+        [ "${_peer}" = "${_self}" ] && continue
+        _addr=$( seance_peer_addr "${_peer}" ) || continue
+        seance_ssh_probe "${_addr}" || continue
+        _live="${_live} ${_peer}"
+    done
+    printf '%s\n' "${_live# }"
+}
+
+# backup_select <guest-filter|""> <dry 0|1>
+#
+# Decide, for every guest this node has, whether it is this node's to back up.
+# Prints one record per guest:
+#
+#   <guest><TAB>ours<TAB><reason>
+#   <guest><TAB>skip<TAB><reason>
+#   <guest><TAB>fail<TAB><reason>
+#
+# The peers are asked ONCE, and only when some stopped guest at home needs the
+# answer; a dry run never asks and says so in the reason.
+backup_select()
+{
+    local _filter _dry _tmp _g _running _reason _live _asked _hit _peer _silent _name _found
+
+    _filter=${1:-}
+    _dry=${2:-0}
+
+    _tmp=$( seance_tmpdir ) || return 2
+
+    adapter_guest_list > "${_tmp}/guests" < /dev/null || {
+        seance_log err "backup: the guest list could not be read"
+        return 2
+    }
+    placement_local > "${_tmp}/placement" || {
+        seance_log err "backup: this node's placement could not be read"
+        return 2
+    }
+
+    _asked=0
+    _found=0
+    : > "${_tmp}/hosted"
+
+    while IFS="${BACKUP_TAB}" read -r _g _type _astart _status _running || [ -n "${_g}" ]; do
+        [ -n "${_g}" ] || continue
+        if [ -n "${_filter}" ] && [ "${_g}" != "${_filter}" ]; then
+            continue
+        fi
+        _found=1
+
+        if ! backup_guest_enabled "${_g}"; then
+            printf '%s\tskip\tbackup=no in the configuration\n' "${_g}"
+            continue
+        fi
+
+        if [ "${_running}" = "1" ]; then
+            printf '%s\tours\trunning here\n' "${_g}"
+            continue
+        fi
+
+        # Stopped. Hosted here for somebody else and not running is a guest
+        # in transit (a failback half done); its home will send it.
+        if awk -F "${BACKUP_TAB}" -v g="${_g}" '$1 == g { f = 1 } END { exit !f }' "${_tmp}/placement"; then
+            printf '%s\tskip\tstopped here and hosted for %s, which sends it\n' \
+                "${_g}" "$( awk -F "${BACKUP_TAB}" -v g="${_g}" '$1 == g { print $2; exit }' "${_tmp}/placement" )"
+            continue
+        fi
+
+        # Stopped at home. Ours unless a living peer runs it -- and a
+        # standalone node has no peers to ask.
+        if conf_standalone; then
+            printf '%s\tours\tstopped at home, standalone node\n' "${_g}"
+            continue
+        fi
+        if [ "${_dry}" -eq 1 ]; then
+            printf '%s\tours\tstopped at home (peer check skipped: dry run)\n' "${_g}"
+            continue
+        fi
+
+        if [ "${_asked}" -eq 0 ]; then
+            _live=$( backup_peers_alive ) || return 2
+            # shellcheck disable=SC2086
+            #   Deliberate word splitting: ${_live} is a list of node keys.
+            hosted_remote ${_live} > "${_tmp}/hosted"
+            _asked=1
+        fi
+
+        _silent=$( awk -F "${BACKUP_TAB}" '$1 == "peer" && $3 == "failed" { print $2 }' "${_tmp}/hosted" | tr '\n' ' ' )
+        if _hit=$( hosted_by "${_tmp}/hosted" "${_g}" ); then
+            _peer=${_hit%% *}
+            case "${_hit}" in
+                *"running=1")
+                    printf '%s\tskip\thosted and running on %s, which sends it\n' "${_g}" "${_peer}"
+                    continue
+                    ;;
+            esac
+        fi
+        if [ -n "${_silent}" ]; then
+            printf '%s\tfail\tstopped at home and %sdid not answer: cannot tell whether it runs there\n' \
+                "${_g}" "${_silent}"
+            continue
+        fi
+        printf '%s\tours\tstopped at home, no living peer runs it\n' "${_g}"
+    done < "${_tmp}/guests"
+
+    if [ -n "${_filter}" ] && [ "${_found}" -eq 0 ]; then
+        printf '%s\tfail\tthis node has no such guest\n' "${_filter}"
+    fi
+
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# The work
+# ---------------------------------------------------------------------------
+
+# backup_snapshot <guest> <datasets-file> <self> <ts>
+#
+# Take the guest's recursive snapshot in this node's lineage and print its
+# short name. A snapshot of that exact instant that already covers the WHOLE
+# tree was taken by a concurrent tick and is reused (D-87, as repl does).
+backup_snapshot()
+{
+    local _guest _file _self _ts _root _short
+
+    _guest=$1
+    _file=$2
+    _self=$3
+    _ts=$4
+
+    _root=$( head -n 1 "${_file}" )
+    _short=$( pol_snap_format "${_self}" "${_ts}" ) || {
+        seance_log err "backup ${_guest}: node key ${_self} cannot appear in a snapshot name"
+        return 1
+    }
+
+    if zfs_snapshot_r "${_root}" "${_short}" 2>/dev/null; then
+        printf '%s\n' "${_short}"
+        return 0
+    fi
+    if repl_snapshot_complete "${_file}" "${_short}"; then
+        seance_log notice "backup ${_guest}: ${_root}@${_short} already exists; another tick took this instant. Sending it."
+        printf '%s\n' "${_short}"
+        return 0
+    fi
+
+    seance_log err "backup ${_guest}: zfs snapshot -r ${_root}@${_short} failed"
+    return 1
+}
+
+# backup_stream_name <guest> <root> <dataset>
+#
+# The name a dataset's stream carries in the repository: <guest>/root.zfs for
+# the guest's root dataset, <guest>/<path under the root>.zfs for a child,
+# with any '/' inside that path written as '__' so the name stays one path
+# component deep and restic's own dump/restore address it by two.
+backup_stream_name()
+{
+    local _guest _root _ds _rel
+
+    _guest=$1; _root=$2; _ds=$3
+
+    if [ "${_ds}" = "${_root}" ]; then
+        printf '%s/root.zfs\n' "${_guest}"
+        return 0
+    fi
+    _rel=${_ds#"${_root}"/}
+    printf '%s/%s.zfs\n' "${_guest}" "$( printf '%s' "${_rel}" | sed -e 's,/,__,g' )"
+}
+
+# backup_stream <guest> <dataset> <short> <name> <label> <self>
+#
+# One dataset's snapshot as a PLAIN full stream into restic. Plain -- not a
+# replication package (-R): that would carry every retained snapshot of the
+# dataset up to the named one, which for a guest that rewrites most of its
+# disk every day is days of churn sent again each night. -p keeps the
+# properties so a receive comes back as the dataset was; -c sends compressed
+# blocks as stored. rc 0 ok, 1 failed.
+backup_stream()
+{
+    local _guest _ds _short _name _label _self _tmp _rcf _rc
+
+    _guest=$1; _ds=$2; _short=$3; _name=$4; _label=$5; _self=$6
+
+    _tmp=$( seance_tmpdir ) || return 1
+    _rcf="${_tmp}/send.rc"
+    seance_rc_capture "${_rcf}" zfs send -c -p "${_ds}@${_short}" |
+        backup_restic backup --stdin --stdin-filename "${_name}" \
+            --host "${_label}" --tag "guest=${_guest}" --tag "node=${_self}" \
+            > "${_tmp}/restic.out" 2>&1
+    _rc=$?
+    if [ "${_rc}" -ne 0 ]; then
+        seance_log err "backup ${_guest}: restic backup of ${_name} failed (rc ${_rc}): $( tail -n 1 "${_tmp}/restic.out" )"
+        return 1
+    fi
+    _rc=$( seance_rc_read "${_rcf}" )
+    if [ "${_rc}" -ne 0 ]; then
+        seance_log err "backup ${_guest}: zfs send ${_ds}@${_short} failed (rc ${_rc}); what restic stored as ${_name} is not a complete stream"
+        return 1
+    fi
+    return 0
+}
+
+# backup_guest <guest> <dry 0|1> <self> <ts>
+#
+# Snapshot the guest's tree once, stream EVERY dataset in it (root first, as
+# zfs lists them), then back up its registration. A guest is ok only when
+# every stream is; a failed stream marks the guest FAIL and the rest are still
+# attempted, so that what the repository holds is as much of the guest as
+# could be sent and the log says exactly which piece is missing. Prints
+# nothing on success; the caller prints the verdict line. rc 0 ok, 1 failed.
+backup_guest()
+{
+    local _guest _dry _self _ts _tmp _root _short _label _sysdir _ds _name _failed
+
+    _guest=$1
+    _dry=$2
+    _self=$3
+    _ts=$4
+
+    _tmp=$( seance_tmpdir ) || return 1
+    _label=$( conf_effective backup_label )
+
+    if ! adapter_guest_datasets "${_guest}" > "${_tmp}/datasets" < /dev/null || [ ! -s "${_tmp}/datasets" ]; then
+        seance_log err "backup ${_guest}: the dataset list could not be read"
+        return 1
+    fi
+    _root=$( head -n 1 "${_tmp}/datasets" )
+    _sysdir=$( adapter_guest_sysdir "${_guest}" ) || {
+        seance_log err "backup ${_guest}: the registration directory could not be named"
+        return 1
+    }
+
+    if [ "${_dry}" -eq 1 ]; then
+        while IFS= read -r _ds || [ -n "${_ds}" ]; do
+            [ -n "${_ds}" ] || continue
+            _name=$( backup_stream_name "${_guest}" "${_root}" "${_ds}" )
+            printf '  would snapshot %s and stream it as %s (host %s, tags guest=%s node=%s)\n' \
+                "${_ds}" "${_name}" "${_label}" "${_guest}" "${_self}"
+        done < "${_tmp}/datasets"
+        printf '  would back up the registration at %s\n' "${_sysdir}"
+        return 0
+    fi
+
+    _short=$( backup_snapshot "${_guest}" "${_tmp}/datasets" "${_self}" "${_ts}" ) || return 1
+
+    _failed=0
+    while IFS= read -r _ds || [ -n "${_ds}" ]; do
+        [ -n "${_ds}" ] || continue
+        _name=$( backup_stream_name "${_guest}" "${_root}" "${_ds}" )
+        backup_stream "${_guest}" "${_ds}" "${_short}" "${_name}" "${_label}" "${_self}" || _failed=1
+    done < "${_tmp}/datasets"
+
+    if [ -d "${_sysdir}" ]; then
+        backup_restic backup "${_sysdir}" --host "${_label}" --tag "guest=${_guest}" --tag "node=${_self}" \
+            > "${_tmp}/restic2.out" 2>&1 || {
+            seance_log err "backup ${_guest}: restic backup of the registration failed: $( tail -n 1 "${_tmp}/restic2.out" )"
+            _failed=1
+        }
+    else
+        seance_log warning "backup ${_guest}: no registration directory at ${_sysdir}; the image was sent without it"
+    fi
+
+    [ "${_failed}" -eq 0 ]
+}
+
+# backup_package_list <file>  -- the installed package list, for the node step.
+# A seam: the test suite stands this in.
+backup_package_list()
+{
+    if command -v pkg > /dev/null 2>&1; then
+        pkg prime-list > "${1:?}" 2>/dev/null
+        return $?
+    fi
+    return 1
+}
+
+# backup_node <dry 0|1> <self>
+#
+# The node's own configuration, the registration of every guest it has, and
+# its package list, into the node repository (or the guest one when no node
+# repository is configured). rc 0 ok, 1 failed.
+backup_node()
+{
+    local _dry _self _tmp _paths _p _present _g _sysdir _out
+
+    _dry=$1
+    _self=$2
+
+    _tmp=$( seance_tmpdir ) || return 1
+    _paths=$( conf_effective backup_node_paths )
+
+    _present=""
+    for _p in ${_paths}; do
+        if [ -e "${_p}" ]; then
+            _present="${_present} ${_p}"
+        else
+            seance_log warning "backup node: ${_p} does not exist here and is left out"
+        fi
+    done
+
+    adapter_guest_list > "${_tmp}/guests" < /dev/null || {
+        seance_log err "backup node: the guest list could not be read"
+        return 1
+    }
+    while IFS="${BACKUP_TAB}" read -r _g _rest || [ -n "${_g}" ]; do
+        [ -n "${_g}" ] || continue
+        _sysdir=$( adapter_guest_sysdir "${_g}" ) || continue
+        [ -d "${_sysdir}" ] && _present="${_present} ${_sysdir}"
+    done < "${_tmp}/guests"
+
+    if backup_package_list "${_tmp}/packages.txt"; then
+        _present="${_present} ${_tmp}/packages.txt"
+    else
+        seance_log warning "backup node: the package list could not be read and is left out"
+    fi
+
+    if [ -z "${_present}" ]; then
+        seance_log err "backup node: nothing to back up"
+        return 1
+    fi
+
+    if [ "${_dry}" -eq 1 ]; then
+        printf '  would back up node paths:%s (host %s, tag node=%s) into %s\n' \
+            "${_present}" "${_self}" "${_self}" "${RESTIC_REPOSITORY}"
+        return 0
+    fi
+
+    # shellcheck disable=SC2086
+    #   Deliberate word splitting: ${_present} is a list of paths.
+    backup_restic backup ${_present} --host "${_self}" --tag "node=${_self}" > "${_tmp}/restic.out" 2>&1 || {
+        seance_log err "backup node: restic backup failed: $( tail -n 1 "${_tmp}/restic.out" )"
+        return 1
+    }
+    return 0
+}
+
+# backup_forget  -- apply the keep policy to the repository in the
+# environment, and prune. rc 0 ok, 1 failed.
+backup_forget()
+{
+    local _tmp _keep
+
+    _tmp=$( seance_tmpdir ) || return 1
+    _keep=$( backup_keep )
+    # shellcheck disable=SC2086
+    #   Deliberate word splitting: ${_keep} is an option list.
+    backup_restic forget --group-by host,paths,tags ${_keep} --prune > "${_tmp}/forget.out" 2>&1 || {
+        seance_log err "backup: restic forget --prune failed on ${RESTIC_REPOSITORY}: $( tail -n 1 "${_tmp}/forget.out" )"
+        return 1
+    }
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
+
+# backup_metrics_write <records-file> <now>
+#
+# records: "<guest><TAB><rc>" per guest attempted (and "_node" for the node
+# step). Written atomically; skipped when the collector directory is absent.
+backup_metrics_write()
+{
+    local _file _now _dir _tmp _g _rc _out
+
+    _file=$1
+    _now=$2
+    _out=${SEANCE_BACKUP_METRICS:-${BACKUP_METRICS_DEFAULT}}
+    _dir=${_out%/*}
+    [ -d "${_dir}" ] || return 0
+
+    _tmp="${_out}.tmp.$$"
+    {
+        printf '# HELP seance_backup_last_run_timestamp_seconds When seance backup last completed a run here.\n'
+        printf 'seance_backup_last_run_timestamp_seconds %s\n' "${_now}"
+        while IFS="${BACKUP_TAB}" read -r _g _rc || [ -n "${_g}" ]; do
+            [ -n "${_g}" ] || continue
+            printf 'seance_backup_last_rc{guest="%s"} %s\n' "${_g}" "${_rc}"
+            if [ "${_rc}" = "0" ]; then
+                printf 'seance_backup_last_success_timestamp_seconds{guest="%s"} %s\n' "${_g}" "${_now}"
+            fi
+        done < "${_file}"
+    } > "${_tmp}" || { rm -f "${_tmp}"; return 1; }
+    mv -f "${_tmp}" "${_out}"
+}
+
+# ---------------------------------------------------------------------------
+# The verb
+# ---------------------------------------------------------------------------
+
+# backup_lock_file  -- one lock per node.
+backup_lock_file()
+{
+    local _d
+    _d=$( seance_run_dir ) || return 1
+    printf '%s/lock/backup\n' "${_d}"
+}
+
+# backup_run <guest-filter|""> <dry 0|1> <prune 0|1> <node-only 0|1> <locked 0|1>
+#
+# Prints one line per guest and a summary. rc 0 every step ok, 1 something
+# failed or another run holds the lock, 2 usage or configuration.
+backup_run()
+{
+    local _filter _dry _prune _node_only _locked _lock _rundir _self _now _ts _tmp
+    local _g _disp _reason _ok _failed _skipped _rc _node_rc _line _args
+
+    _filter=${1:-}
+    _dry=${2:-0}
+    _prune=${3:-0}
+    _node_only=${4:-0}
+    _locked=${5:-0}
+
+    _self=$( seance_self_key ) || {
+        seance_log err "backup: this node is not in the configuration"
+        return 2
+    }
+
+    # The guest repository must exist even for --node-only: the node step
+    # falls back to it.
+    backup_repo_env guest || return 2
+    BACKUP_RESTIC=$( conf_effective backup_restic )
+
+    if [ "${_locked}" -eq 0 ] && [ "${_dry}" -eq 0 ]; then
+        _lock=$( backup_lock_file ) ||
+            seance_die 2 "backup: no run directory; set SEANCE_RUN_DIR or run under CBSD"
+        _rundir=${_lock%/*}
+        mkdir -p "${_rundir}" || seance_die 1 "backup: cannot create ${_rundir}"
+        _args="--locked"
+        [ -n "${_filter}" ] && _args="${_args} --guest ${_filter}"
+        [ "${_prune}" -eq 1 ] && _args="${_args} --prune"
+        [ "${_node_only}" -eq 1 ] && _args="${_args} --node-only"
+        # shellcheck disable=SC2086
+        #   Deliberate word splitting: ${_args} is an argument list built above.
+        lockf -s -t 0 "${_lock}" "${SEANCE_ROOT}/bin/seance" backup ${_args} < /dev/null
+        _rc=$?
+        if [ "${_rc}" -eq "${BACKUP_RC_LOCKED}" ]; then
+            printf 'backup: another run holds the lock on this node; nothing done\n'
+            return 1
+        fi
+        return "${_rc}"
+    fi
+
+    [ "${_dry}" -eq 1 ] || seance_require_cmd "${BACKUP_RESTIC}" || return 2
+
+    _tmp=$( seance_tmpdir ) || return 2
+    _now=$( pol_now )
+    _ts=$( pol_epoch_to_ts "${_now}" ) || return 2
+    : > "${_tmp}/results"
+    _ok=0; _failed=0; _skipped=0
+
+    if [ "${_node_only}" -eq 0 ]; then
+        backup_select "${_filter}" "${_dry}" > "${_tmp}/select" || return 2
+        while IFS="${BACKUP_TAB}" read -r _g _disp _reason || [ -n "${_g}" ]; do
+            [ -n "${_g}" ] || continue
+            case "${_disp}" in
+                skip)
+                    printf 'backup %s: skip (%s)\n' "${_g}" "${_reason}"
+                    _skipped=$(( _skipped + 1 ))
+                    ;;
+                fail)
+                    printf 'backup %s: FAIL (%s)\n' "${_g}" "${_reason}"
+                    printf '%s\t1\n' "${_g}" >> "${_tmp}/results"
+                    _failed=$(( _failed + 1 ))
+                    ;;
+                ours)
+                    if [ "${_dry}" -eq 1 ]; then
+                        printf 'backup %s: would send (%s)\n' "${_g}" "${_reason}"
+                        backup_guest "${_g}" 1 "${_self}" "${_ts}"
+                        _ok=$(( _ok + 1 ))
+                        continue
+                    fi
+                    if backup_guest "${_g}" 0 "${_self}" "${_ts}"; then
+                        printf 'backup %s: ok (%s)\n' "${_g}" "${_reason}"
+                        printf '%s\t0\n' "${_g}" >> "${_tmp}/results"
+                        _ok=$(( _ok + 1 ))
+                    else
+                        printf 'backup %s: FAIL (see the log)\n' "${_g}"
+                        printf '%s\t1\n' "${_g}" >> "${_tmp}/results"
+                        _failed=$(( _failed + 1 ))
+                    fi
+                    ;;
+            esac
+        done < "${_tmp}/select"
+    fi
+
+    # The node step, in its own repository when one is configured.
+    backup_repo_env node || return 2
+    if backup_node "${_dry}" "${_self}"; then
+        _node_rc=0
+        if [ "${_dry}" -eq 1 ]; then printf 'backup node: would send\n'; else printf 'backup node: ok\n'; fi
+    else
+        _node_rc=1
+        printf 'backup node: FAIL (see the log)\n'
+    fi
+    printf '_node\t%s\n' "${_node_rc}" >> "${_tmp}/results"
+
+    if [ "${_prune}" -eq 1 ]; then
+        if conf_has backup_node_repo; then
+            if [ "${_dry}" -eq 1 ]; then
+                printf 'backup: would forget %s --prune on the node repository\n' "$( backup_keep )"
+            elif ! backup_forget; then
+                _node_rc=1
+                printf 'backup: FAIL forgetting on the node repository\n'
+            fi
+        fi
+        backup_repo_env guest || return 2
+        if [ "${_dry}" -eq 1 ]; then
+            printf 'backup: would forget %s --prune on the guest repository\n' "$( backup_keep )"
+        elif ! backup_forget; then
+            _node_rc=1
+            printf 'backup: FAIL forgetting on the guest repository\n'
+        fi
+    fi
+
+    if [ "${_dry}" -eq 1 ]; then
+        printf 'backup: dry run, %d guest(s) would be sent, %d skipped, %d cannot be decided; nothing was sent, no peer was asked\n' \
+            "${_ok}" "${_skipped}" "${_failed}"
+    else
+        backup_metrics_write "${_tmp}/results" "$( pol_now )"
+        printf 'backup: %d ok, %d failed, %d skipped, node %s\n' \
+            "${_ok}" "${_failed}" "${_skipped}" "$( [ "${_node_rc}" -eq 0 ] && echo ok || echo FAIL )"
+    fi
+
+    [ "${_failed}" -eq 0 ] && [ "${_node_rc}" -eq 0 ]
+}
