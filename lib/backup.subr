@@ -596,21 +596,53 @@ backup_forget()
 # Metrics
 # ---------------------------------------------------------------------------
 
-# backup_metrics_write <records-file> <now>
+# backup_metrics_write <records-file> <now> <partial 0|1>
 #
 # records: "<guest><TAB><rc>" per guest attempted (and "_node" for the node
 # step). Written atomically; skipped when the collector directory is absent.
+#
+# A PARTIAL RUN MUST NOT NARROW THE MONITORING. This file is rebuilt from the
+# records of the run that writes it, so a run narrowed by --guest or
+# --node-only used to replace it with just those rows -- and since BackupStale
+# tests `seance_backup_last_success_timestamp_seconds` PER SERIES, a guest whose
+# row vanished stopped being watched rather than alerting. Measured 2026-12-23:
+# one `backup --guest <g>` by hand left a node publishing two rows where it had
+# six, and four guests went unwatched until the next full run.
+#
+# So a partial run CARRIES FORWARD the rows of guests it did not attempt, and a
+# full run still replaces the file wholesale -- a full run is the authority on
+# which guests exist here, which is what makes a destroyed guest's row go away
+# instead of being resurrected forever.
 backup_metrics_write()
 {
-    local _file _now _dir _tmp _g _rc _out
+    local _file _now _partial _dir _tmp _g _rc _out _keep _line
 
     _file=$1
     _now=$2
+    _partial=${3:-0}
     _out=${SEANCE_BACKUP_METRICS:-${BACKUP_METRICS_DEFAULT}}
     _dir=${_out%/*}
     [ -d "${_dir}" ] || return 0
 
     _tmp="${_out}.tmp.$$"
+    _keep="${_tmp}.keep"
+    : > "${_keep}"
+    if [ "${_partial}" -eq 1 ] && [ -r "${_out}" ]; then
+        # Every guest row already published whose guest this run did not touch.
+        # Matched on the exact `guest="<g>"` token so a name that is a prefix of
+        # another cannot carry the wrong row forward.
+        while IFS= read -r _line; do
+            case "${_line}" in
+                'seance_backup_last_rc{guest="'*|'seance_backup_last_success_timestamp_seconds{guest="'*)
+                    _g=${_line#*guest=\"}
+                    _g=${_g%%\"*}
+                    if ! grep -q "^${_g}${BACKUP_TAB}" "${_file}" 2>/dev/null; then
+                        printf '%s\n' "${_line}" >> "${_keep}"
+                    fi
+                    ;;
+            esac
+        done < "${_out}"
+    fi
     {
         printf '# HELP seance_backup_last_run_timestamp_seconds When seance backup last completed a run here.\n'
         printf 'seance_backup_last_run_timestamp_seconds %s\n' "${_now}"
@@ -621,7 +653,9 @@ backup_metrics_write()
                 printf 'seance_backup_last_success_timestamp_seconds{guest="%s"} %s\n' "${_g}" "${_now}"
             fi
         done < "${_file}"
-    } > "${_tmp}" || { rm -f "${_tmp}"; return 1; }
+        cat "${_keep}"
+    } > "${_tmp}" || { rm -f "${_tmp}" "${_keep}"; return 1; }
+    rm -f "${_keep}"
     mv -f "${_tmp}" "${_out}"
 }
 
@@ -758,7 +792,10 @@ backup_run()
         printf 'backup: dry run, %d guest(s) would be sent, %d skipped, %d cannot be decided; nothing was sent, no peer was asked\n' \
             "${_ok}" "${_skipped}" "${_failed}"
     else
-        backup_metrics_write "${_tmp}/results" "$( pol_now )"
+        # Narrowed by --guest or --node-only: carry forward the rows of the
+        # guests this run did not attempt (see backup_metrics_write).
+        backup_metrics_write "${_tmp}/results" "$( pol_now )" \
+            "$( [ -n "${_filter}" ] || [ "${_node_only}" -eq 1 ] && echo 1 || echo 0 )"
         printf 'backup: %d ok, %d failed, %d skipped, node %s\n' \
             "${_ok}" "${_failed}" "${_skipped}" "$( [ "${_node_rc}" -eq 0 ] && echo ok || echo FAIL )"
     fi

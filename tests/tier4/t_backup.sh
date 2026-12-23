@@ -205,7 +205,7 @@ run_backup()
 
 restic_calls() { grep -v '^stdin ' "${WORLD_DIR}/restic.log" 2>/dev/null; }
 
-t_plan 90
+t_plan 96
 
 # ---------------------------------------------------------------------------
 # A plain run: the two running guests, arc01 stopped at home with peers alive
@@ -247,6 +247,30 @@ t_like "$( cat "${M}" )" "^seance_backup_last_run_timestamp_seconds [0-9]*$" "me
 t_like "$( cat "${M}" )" 'seance_backup_last_rc[{]guest="web01"[}] 0' "metrics: a guest's rc"
 t_like "$( cat "${M}" )" 'seance_backup_last_success_timestamp_seconds[{]guest="arc01"[}] [0-9]*' "metrics: a guest's last success"
 t_like "$( cat "${M}" )" 'seance_backup_last_rc[{]guest="_node"[}] 0' "metrics: the node step as _node"
+
+# A PARTIAL RUN MUST NOT NARROW THE MONITORING. Same world as the full run
+# above, so the file it wrote is what a narrowed run now has to preserve.
+# Measured 2026-12-23: a hand-run `backup --guest <g>` replaced a node's six
+# rows with two, and because BackupStale tests the success stamp PER SERIES the
+# four guests whose rows vanished stopped being watched instead of alerting.
+run_backup --guest web01
+t_like "$( cat "${M}" )" 'seance_backup_last_rc[{]guest="web01"[}] 0' \
+    "a narrowed run records the guest it ran"
+t_like "$( cat "${M}" )" 'seance_backup_last_rc[{]guest="db01"[}] 0' \
+    "and carries forward a guest it did not attempt, so that guest stays WATCHED"
+t_like "$( cat "${M}" )" 'seance_backup_last_success_timestamp_seconds[{]guest="arc01"[}] [0-9]*' \
+    "including the success stamp BackupStale reads, not just the rc"
+t_is "$( grep -c 'seance_backup_last_rc[{]guest=' "${M}" )" "4" \
+    "so the node still publishes one row per guest plus _node, not only the one it ran"
+
+# ...AND A FULL RUN STILL REPLACES IT WHOLESALE, which is what makes a destroyed
+# guest's row stop being published rather than carried forward forever.
+printf 'seance_backup_last_rc{guest="departed99"} 0\n' >> "${M}"
+run_backup
+t_unlike "$( cat "${M}" )" 'guest="departed99"' \
+    "a full run replaces the file wholesale: it is the authority on which guests exist here"
+t_like "$( cat "${M}" )" 'seance_backup_last_rc[{]guest="db01"[}] 0' \
+    "and still carries every guest it did attempt"
 
 # ---------------------------------------------------------------------------
 # backup=no, and a stopped home guest a peer runs
