@@ -49,6 +49,17 @@ case " $* " in
 esac
 case "${WORLD_RESTIC:-ok}" in
     fail) echo "Fatal: unable to open repository" >&2; exit 1 ;;
+    failonce)
+        # The measured transient: the repository is fine, the sftp session is
+        # not. Fails the first stream upload of the run only.
+        case " $* " in
+            *" --stdin "*)
+                if [ ! -f "${WORLD_DIR}/restic.failedonce" ]; then
+                    : > "${WORLD_DIR}/restic.failedonce"
+                    echo "Fatal: unable to open repository: unable to start the sftp session, error: error receiving version packet from server: server unexpectedly closed connection: unexpected EOF" >&2
+                    exit 1
+                fi ;;
+        esac ;;
     failforget) case " $* " in *" forget "*) echo "Fatal: unable to create lock" >&2; exit 1 ;; esac ;;
 esac
 exit 0
@@ -69,6 +80,16 @@ case "$*" in
     "send -c -p "*) head -c 4096 /dev/zero; case "${WORLD_ZFS_SEND:-ok}" in fail) exit 1 ;; fail:*) case "$*" in *"${WORLD_ZFS_SEND#fail:}"*) exit 1 ;; esac ;; esac; exit 0 ;;
     *) echo "unexpected zfs $*" >&2; exit 1 ;;
 esac
+EOF2
+
+# recordsleep: stands in for sleep(1) in the stream retry and writes each delay
+# it was handed, so the backoff is measured by the numbers it ASKED FOR rather
+# than by the line it logged. A script and not a shell function: the retry
+# invokes it indirectly through ${BACKUP_STREAM_SLEEP_CMD}, which shellcheck
+# cannot see (SC2329), and t_ladder.sh already stubs its sleep this way.
+cat > "${SHIM}/recordsleep" <<'EOF2'
+printf '%s\n' "$1" >> "${WORLD_DIR}/sleep.log"
+exit 0
 EOF2
 
 cat > "${SHIM}/pkg" <<'EOF2'
@@ -145,6 +166,12 @@ world()
     WORLD_DIR=$( t_tmpdir ); export WORLD_DIR
     WORLD_SSH_ALIVE="bravo-mgmt.example.net charlie-mgmt.example.net"; export WORLD_SSH_ALIVE
     WORLD_RESTIC=ok; WORLD_ZFS_SNAP=ok; WORLD_ZFS_SEND=ok; export WORLD_RESTIC WORLD_ZFS_SNAP WORLD_ZFS_SEND
+    # The retry's wait is injected so the suite never sits in sleep(1), and it
+    # RECORDS what it was asked to wait -- a backoff whose delays are thrown
+    # away is only a claim. The attempt count and the base are left at the
+    # shipped defaults so the tests measure what the product does rather than
+    # numbers the test chose.
+    BACKUP_STREAM_SLEEP_CMD="${SHIM}/recordsleep"; export BACKUP_STREAM_SLEEP_CMD
     SEANCE_STATE_DIR="${WORLD_DIR}/state"; SEANCE_RUN_DIR="${WORLD_DIR}/run"; export SEANCE_STATE_DIR SEANCE_RUN_DIR
     mkdir -p "${SEANCE_STATE_DIR}" "${SEANCE_RUN_DIR}"
     SEANCE_MOCK_LOG="${WORLD_DIR}/mock.log"; SEANCE_MOCK_SCRIPT="${WORLD_DIR}/mock.script"; export SEANCE_MOCK_LOG SEANCE_MOCK_SCRIPT
@@ -178,7 +205,7 @@ run_backup()
 
 restic_calls() { grep -v '^stdin ' "${WORLD_DIR}/restic.log" 2>/dev/null; }
 
-t_plan 82
+t_plan 90
 
 # ---------------------------------------------------------------------------
 # A plain run: the two running guests, arc01 stopped at home with peers alive
@@ -349,6 +376,25 @@ run_backup --guest web01
 t_is "${RC}" "1" "restic failing fails the run"
 t_like "${OUT}" "backup web01: FAIL \(see the log\)" "and the guest line says FAIL"
 t_like "$( cat "${WORLD_DIR}/stderr" )" "restic backup of web01/root.zfs failed \(rc 1\): Fatal: unable to open repository" "with the stream's name and restic's last line in the log"
+t_is "$( restic_calls | grep -c 'backup --stdin --stdin-filename web01/root.zfs' )" "3" \
+    "a persistent failure is attempted BACKUP_STREAM_ATTEMPTS times and then stops, rather than retrying forever"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "web01/root.zfs failed on every one of 3 attempts" \
+    "and the log says the retries were exhausted, so an operator cannot read the last line as a lone transient"
+t_is "$( tr '\n' ' ' < "${WORLD_DIR}/sleep.log" )" "60 120 " \
+    "the wait DOUBLES between attempts -- the delays it actually asked for, not the ones it logged"
+
+# A TRANSIENT MUST NOT COST THE NIGHT. Measured 2026-12-23: restic could not
+# start the repository's sftp session for one guest, the four after it in the
+# same run succeeded, nothing retried, and that guest had no new off-site copy
+# for 24 hours. Fails the first upload only, then answers normally.
+write_conf; world; WORLD_RESTIC=failonce; export WORLD_RESTIC
+run_backup --guest web01
+t_is "${RC}" "0" "a transient on the first upload no longer fails the run"
+t_like "${OUT}" "backup web01: ok" "and the guest ends ok"
+t_is "$( restic_calls | grep -c 'backup --stdin --stdin-filename web01/root.zfs' )" "2" \
+    "the stream was attempted twice: the transient, then the retry that carried it"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "attempt 1/3, retrying" \
+    "with the attempt it retried named, so a retried night is distinguishable from a clean one"
 
 write_conf; world; WORLD_ZFS_SEND=fail; export WORLD_ZFS_SEND
 run_backup --guest web01
@@ -360,7 +406,15 @@ run_backup --guest db01
 t_is "${RC}" "1" "one failed dataset of a guest's tree fails the guest"
 t_like "${OUT}" "backup db01: FAIL" "named"
 t_like "$( restic_calls )" "stdin-filename db01/dsk1.vhd.zfs" "but the other dataset was still sent"
-t_is "$( grep -c '^stdin 4096 bytes' "${WORLD_DIR}/restic.log" )" "2" "both streams were attempted"
+# The retry changes this count and the change is the point: only db01's ROOT
+# send is made to fail ("pool0/db01@" does not match the child's
+# "pool0/db01/dsk1.vhd@"), so the failing dataset is attempted three times and
+# the healthy one once. Counted per dataset rather than as a total, so a wrong
+# distribution cannot satisfy the same sum.
+t_is "$( restic_calls | grep -c 'stdin-filename db01/root.zfs' )" "3" \
+    "the failing dataset was attempted three times"
+t_is "$( restic_calls | grep -c 'stdin-filename db01/dsk1.vhd.zfs' )" "1" \
+    "and the healthy one exactly once -- a retry of one dataset does not resend its siblings"
 t_like "$( cat "${SEANCE_BACKUP_METRICS}" )" 'seance_backup_last_rc[{]guest="db01"[}] 1' "and the metrics say which guest"
 
 write_conf; world; WORLD_ZFS_SNAP=exists; export WORLD_ZFS_SNAP

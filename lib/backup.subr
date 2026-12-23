@@ -71,6 +71,35 @@ BACKUP_METRICS_DEFAULT=/var/db/node_exporter/textfile/seance-backup.prom
 BACKUP_RESTIC=restic
 BACKUP_SFTP_CMD=""
 
+# ONE TRANSIENT MUST NOT COST A WHOLE NIGHT. A stream is attempted more than
+# once because the failure this guards is a connect-time one: the repository's
+# sftp session failing to start ("server unexpectedly closed connection")
+# leaves the repository fine and the night's copy missing until the next run,
+# which for a daily cadence is 24 hours of a guest with no new off-site copy.
+# Measured 2026-12-23: one such failure, the four guests after it in the same
+# run all succeeded, and nothing retried the one that did not.
+#
+# THE WHOLE ATTEMPT IS RETRIED, send and upload together, and that is a choice
+# rather than an oversight: the two are one pipeline here and its halves cannot
+# be re-run independently -- a retried upload needs a stream to feed it. The
+# cost is that a DETERMINISTIC failure (a dataset that is gone, a key that is
+# refused) is now paid for BACKUP_STREAM_ATTEMPTS attempts before the verdict,
+# which a nightly job can afford and which the log makes legible, because every
+# attempt says which number it was.
+#
+# THE WAIT DOUBLES. A fixed wait is wrong in both directions for this failure:
+# too short and all the attempts land inside the same upstream blip, too long
+# and a run that would have recovered on the second try sits idle. Doubling from
+# a base covers a short blip quickly and a longer one without extra attempts.
+# Capped, so raising the attempt count cannot produce an absurd final wait.
+#
+# Injectable sleep so tests do not wait, the same seam gate uses for its
+# enumeration retries.
+BACKUP_STREAM_ATTEMPTS=${BACKUP_STREAM_ATTEMPTS:-3}
+BACKUP_STREAM_SLEEP_CMD=${BACKUP_STREAM_SLEEP_CMD:-sleep}
+BACKUP_STREAM_BACKOFF_SECS=${BACKUP_STREAM_BACKOFF_SECS:-60}
+BACKUP_STREAM_BACKOFF_MAX=${BACKUP_STREAM_BACKOFF_MAX:-600}
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -357,27 +386,59 @@ backup_stream_name()
 # blocks as stored. rc 0 ok, 1 failed.
 backup_stream()
 {
-    local _guest _ds _short _name _label _self _tmp _rcf _rc
+    local _guest _ds _short _name _label _self _tmp _rcf _rc _attempt _why _wait
 
     _guest=$1; _ds=$2; _short=$3; _name=$4; _label=$5; _self=$6
 
     _tmp=$( seance_tmpdir ) || return 1
     _rcf="${_tmp}/send.rc"
-    seance_rc_capture "${_rcf}" zfs send -c -p "${_ds}@${_short}" |
-        backup_restic backup --stdin --stdin-filename "${_name}" \
-            --host "${_label}" --tag "guest=${_guest}" --tag "node=${_self}" \
-            > "${_tmp}/restic.out" 2>&1
-    _rc=$?
-    if [ "${_rc}" -ne 0 ]; then
-        seance_log err "backup ${_guest}: restic backup of ${_name} failed (rc ${_rc}): $( tail -n 1 "${_tmp}/restic.out" )"
-        return 1
-    fi
-    _rc=$( seance_rc_read "${_rcf}" )
-    if [ "${_rc}" -ne 0 ]; then
-        seance_log err "backup ${_guest}: zfs send ${_ds}@${_short} failed (rc ${_rc}); what restic stored as ${_name} is not a complete stream"
-        return 1
-    fi
-    return 0
+
+    _attempt=1
+    _wait=${BACKUP_STREAM_BACKOFF_SECS}
+    while :; do
+        # Truncated per attempt so a retry cannot read the previous one's
+        # status. seance_rc_read answers 125 for an absent or unparsable
+        # value, so a pipeline whose left side never ran reads as a failure
+        # and is retried rather than passing on a stale 0.
+        : > "${_rcf}"
+        seance_rc_capture "${_rcf}" zfs send -c -p "${_ds}@${_short}" |
+            backup_restic backup --stdin --stdin-filename "${_name}" \
+                --host "${_label}" --tag "guest=${_guest}" --tag "node=${_self}" \
+                > "${_tmp}/restic.out" 2>&1
+        _rc=$?
+        _why=""
+        if [ "${_rc}" -ne 0 ]; then
+            _why="restic backup of ${_name} failed (rc ${_rc}): $( tail -n 1 "${_tmp}/restic.out" )"
+        else
+            _rc=$( seance_rc_read "${_rcf}" )
+            if [ "${_rc}" -ne 0 ]; then
+                _why="zfs send ${_ds}@${_short} failed (rc ${_rc}); what restic stored as ${_name} is not a complete stream"
+            fi
+        fi
+        if [ -z "${_why}" ]; then
+            return 0
+        fi
+
+        # LAST ATTEMPT KEEPS THE ORIGINAL WORDING. The verdict line an operator
+        # greps for is unchanged by the retry; the attempt count is said on its
+        # own line so a retry never dilutes the reason it failed.
+        if [ "${_attempt}" -ge "${BACKUP_STREAM_ATTEMPTS}" ]; then
+            seance_log err "backup ${_guest}: ${_why}"
+            if [ "${BACKUP_STREAM_ATTEMPTS}" -gt 1 ]; then
+                seance_log err "backup ${_guest}: ${_name} failed on every one of" \
+                    "${BACKUP_STREAM_ATTEMPTS} attempts"
+            fi
+            return 1
+        fi
+        seance_log warning "backup ${_guest}: ${_why}" \
+            "-- attempt ${_attempt}/${BACKUP_STREAM_ATTEMPTS}," \
+            "retrying in ${_wait}s"
+        ${BACKUP_STREAM_SLEEP_CMD} "${_wait}"
+        _wait=$(( _wait * 2 ))
+        [ "${_wait}" -gt "${BACKUP_STREAM_BACKOFF_MAX}" ] &&
+            _wait=${BACKUP_STREAM_BACKOFF_MAX}
+        _attempt=$(( _attempt + 1 ))
+    done
 }
 
 # backup_guest <guest> <dry 0|1> <self> <ts>

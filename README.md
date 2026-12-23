@@ -1036,7 +1036,19 @@ package (`-R`): that carries every retained snapshot up to the named one,
 which for a guest that rewrites most of its disk every day is days of churn
 resent nightly. A guest is ok only when every one of its streams is; a
 failed stream marks it FAIL and the rest are still sent, so the log and the
-metrics say which piece is missing. Then the **node
+metrics say which piece is missing. A stream that fails is **attempted three
+times** before that verdict, waiting 60s then 120s between tries (doubling from
+`BACKUP_STREAM_BACKOFF_SECS`, capped at `BACKUP_STREAM_BACKOFF_MAX`, for
+`BACKUP_STREAM_ATTEMPTS` attempts): the failure worth retrying is a connect-time
+one — the repository's sftp session failing to start leaves the repository
+intact and the night's copy missing until the next run, which on a daily cadence
+is 24 hours without a new off-site copy of that guest. Each retry is logged as
+`attempt <n>/<total>, retrying in <n>s`, and an exhausted stream says it failed
+on every attempt, so a retried night is never mistaken for a clean one and a
+persistent outage is never mistaken for a transient. The whole attempt is
+retried, send and upload together, because the two are one pipeline and a
+retried upload needs a stream to feed it; the cost is that a deterministic
+failure is paid for three times before the verdict. Then the **node
 step**: `backup_node_paths`, the registration of every guest this node has,
 and the installed package list, into `backup_node_repo` when one is
 configured (so a hypervisor can be rebuilt from that repository alone) or
