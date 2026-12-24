@@ -47,13 +47,16 @@ guest db01 inherited staleness_max 900
 guest db01 unset heir
 guest db01 unset heir2
 guest db01 unset backup
+guest db01 unset backup_exclude
 guest bulk01 override cadence 3600
 guest bulk01 override staleness_max 14400
 guest bulk01 unset heir
 guest bulk01 unset heir2
 guest bulk01 unset backup
+guest bulk01 unset backup_exclude
 guest web01 inherited cadence 900
 guest web01 inherited staleness_max 2700
 guest web01 override heir charlie
 guest web01 override heir2 bravo
 guest web01 unset backup
+guest web01 unset backup_exclude

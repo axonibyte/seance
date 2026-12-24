@@ -301,3 +301,15 @@ node_charlie_heir2=bravo
 # A guest nobody wants backed up -- scratch, a build runner, a copy of
 # something that lives elsewhere -- opts out. The default is yes.
 #guest_scratch01_backup=no
+
+# ONE DISK of a guest off the off-site copy, the guest itself still backed up.
+# The value is a dataset TAIL relative to the guest's root ("dsk2.vhd"), space
+# separated for more than one. Those datasets are still snapshotted, still
+# replicated and still fail over with the guest -- only the off-site stream
+# skips them. For a disk whose contents rebuild themselves: a cache, a staging
+# area, anything whose churn would be re-read and re-uploaded every night for
+# nothing. `seance backup --dry-run` names what it takes out.
+#
+# It is NOT a way to exclude a whole guest -- that is guest_<g>_backup=no, and
+# the two together are reported as redundant.
+#guest_scratch01_backup_exclude=dsk2.vhd

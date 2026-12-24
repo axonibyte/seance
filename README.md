@@ -1048,7 +1048,41 @@ on every attempt, so a retried night is never mistaken for a clean one and a
 persistent outage is never mistaken for a transient. The whole attempt is
 retried, send and upload together, because the two are one pipeline and a
 retried upload needs a stream to feed it; the cost is that a deterministic
-failure is paid for three times before the verdict. Then the **node
+failure is paid for three times before the verdict.
+
+**Keeping one disk off the off-site copy.** A guest's `backup_exclude`
+(`guest_<g>_backup_exclude`) names dataset **tails**, relative to the guest's
+root dataset, that are not streamed off-site. Everything else about those datasets is unchanged: the recursive
+snapshot still covers them, replication still carries them, and they still fail
+over with the guest -- only the off-site stream skips them. It is for a disk
+whose contents rebuild themselves, such as a cache or a staging area whose churn
+would otherwise be re-read and re-uploaded every night.
+
+```
+guest_web01_backup_exclude=dsk2.vhd             # one disk
+guest_web01_backup_exclude=dsk2.vhd dsk3.vhd    # several, space separated
+guest_db01_backup_exclude=dsk1.vhd/scratch      # a nested child keeps its slash
+```
+
+`seance backup --dry-run` names what the exclusion takes out, which is where it
+is confirmed before a night rides on it:
+
+```
+backup web01: would send (running here)
+  would snapshot .../web01 and stream it as web01/root.zfs
+  would SKIP .../web01/dsk2.vhd (backup_exclude)
+```
+
+A tail and not a full dataset name, because a tail is the same on every node
+whatever its pool is called, and because it is what `zfs list` shows; the tail is
+derived exactly as the stream name derives it, so the knob cannot drift from
+what it skips. **It is not a way to exclude a whole guest** -- that is
+`guest_<g>_backup=no`, and the two together are reported as redundant. A value
+that is empty, a full path, a snapshot, or the guest's own root is refused by
+`config --check`; a tail that names no dataset of the guest cannot be seen from
+a configuration alone, so the RUN says so instead, naming the word and the
+consequence, because an exclusion that silently matches nothing sends the very
+churn it was added to stop and still reports ok. Then the **node
 step**: `backup_node_paths`, the registration of every guest this node has,
 and the installed package list, into `backup_node_repo` when one is
 configured (so a hypervisor can be rebuilt from that repository alone) or

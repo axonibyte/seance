@@ -41,7 +41,7 @@ check_says()
     conf_check 2>&1 | grep -c -- "$1"
 }
 
-t_plan 57
+t_plan 68
 
 # --- defaults -------------------------------------------------------------
 load
@@ -59,6 +59,46 @@ t_rc 0 "and leaves the others in" -- backup_guest_enabled db01
 t_is "$( check_says PASS )" "1" "yes/no is valid"
 load "guest_web01_backup=maybe"
 t_is "$( check_says 'guest web01: backup must be yes or no' )" "1" "anything else is refused by name"
+
+# --- backup_exclude: one dataset off the off-site copy ----------------------
+#
+# The knob keeps ONE dataset of a guest out of the off-site stream while the
+# guest is still backed up. Every refusal below is a spelling that would
+# otherwise fail quietly rather than loudly.
+load "guest_web01_backup_exclude=dsk2.vhd"
+t_is "$( check_says PASS )" "1" "a dataset tail is valid"
+t_rc 0 "and the dataset it names is excluded" -- \
+    backup_dataset_excluded web01 pool0/web01 pool0/web01/dsk2.vhd
+t_rc 1 "while its siblings are not" -- \
+    backup_dataset_excluded web01 pool0/web01 pool0/web01/dsk1.vhd
+t_rc 1 "and the guest's ROOT never is, whatever the list says" -- \
+    backup_dataset_excluded web01 pool0/web01 pool0/web01
+
+load "guest_web01_backup_exclude=dsk2.vhd dsk3.vhd"
+t_rc 0 "a space-separated list excludes the first" -- \
+    backup_dataset_excluded web01 pool0/web01 pool0/web01/dsk2.vhd
+t_rc 0 "and the second" -- \
+    backup_dataset_excluded web01 pool0/web01 pool0/web01/dsk3.vhd
+
+load "guest_web01_backup_exclude="
+t_is "$( check_says 'backup_exclude is set to nothing' )" "1" \
+    "an empty value is refused: the line was meant to say something"
+
+load "guest_web01_backup_exclude=/pool0/web01/dsk2.vhd"
+t_is "$( check_says 'is a path' )" "1" \
+    "a full dataset path is refused -- it is not portable and would match nothing"
+
+load "guest_web01_backup_exclude=web01"
+t_is "$( check_says "names the" )" "1" \
+    "naming the guest's own root is refused and points at backup=no"
+
+load "guest_web01_backup_exclude=dsk2.vhd@seance-alpha-1"
+t_is "$( check_says 'names a' )" "1" "a snapshot is refused: it takes a dataset tail"
+
+load "guest_web01_backup=no
+guest_web01_backup_exclude=dsk2.vhd"
+t_is "$( check_says 'excludes nothing from a guest that is not backed up' )" "1" \
+    "backup=no plus an exclude list is called out as redundant rather than ignored"
 
 # --- shape checks ----------------------------------------------------------
 load "backup_repo=sftp:u@h:p"

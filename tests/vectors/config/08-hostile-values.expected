@@ -47,3 +47,4 @@ guest web01 override staleness_max 21600
 guest web01 override heir bravo
 guest web01 unset heir2
 guest web01 unset backup
+guest web01 unset backup_exclude

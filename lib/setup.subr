@@ -1371,6 +1371,21 @@ setup_ask_guest_backup()
     fi
 }
 
+setup_ask_guest_backup_exclude()
+{
+    local _g _v
+    _g=$1
+    # setup-answer: guest:backup_exclude
+    _v=$( setup_dialog --title "Guest ${_g}" --inputbox \
+        "guest_${_g}_backup_exclude: dataset tails of ${_g}, relative to its root, that are NOT sent off-site -- e.g. 'dsk2.vhd', space separated for more than one. They are still snapshotted, still replicated and still fail over; only the off-site copy skips them. Leave blank to send the whole guest." \
+        0 0 "$( setup_get "guest_${_g}_backup_exclude" "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set "guest_${_g}_backup_exclude" "${_v}"
+    else
+        setup_unset "guest_${_g}_backup_exclude"
+    fi
+}
+
 setup_screen_guests()
 {
     local _g _more
@@ -1384,6 +1399,7 @@ setup_screen_guests()
         setup_ask_guest_heir "${_g}"          || return $?
         setup_ask_guest_heir2 "${_g}"         || return $?
         setup_ask_guest_backup "${_g}"        || return $?
+        setup_ask_guest_backup_exclude "${_g}" || return $?
         setup_ask_names "${_g}"               || return $?
 
         # setup-nodata: flow control only -- loop back for another guest, or

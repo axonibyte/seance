@@ -205,7 +205,7 @@ run_backup()
 
 restic_calls() { grep -v '^stdin ' "${WORLD_DIR}/restic.log" 2>/dev/null; }
 
-t_plan 96
+t_plan 107
 
 # ---------------------------------------------------------------------------
 # A plain run: the two running guests, arc01 stopped at home with peers alive
@@ -283,6 +283,41 @@ t_like "${OUT}" "backup db01: skip \(backup=no in the configuration\)" "backup=n
 t_like "${OUT}" "backup arc01: skip \(hosted and running on bravo, which sends it\)" "a stopped home guest that bravo runs is bravo's to send"
 t_like "${OUT}" "backup: 1 ok, 0 failed, 2 skipped, node ok$" "summary"
 t_is "$( restic_calls | grep -c 'stdin-filename' )" "1" "only web01 streamed"
+
+# ---------------------------------------------------------------------------
+# backup_exclude: ONE dataset off the off-site copy, the guest still backed up
+#
+# The case this exists for: a disk whose contents churn and rebuild themselves
+# should stay in the guest's tree -- snapshotted, replicated, failing over with
+# the guest -- and skip only the off-site stream. db01 is the two-dataset guest
+# here, so excluding its disk leaves exactly one stream.
+# ---------------------------------------------------------------------------
+write_conf "guest_db01_backup_exclude=dsk1.vhd"; world
+run_backup --guest db01
+t_is "${RC}" "0" "a guest with an excluded dataset still succeeds"
+t_like "${OUT}" "backup db01: ok" "and is ok, not skipped: the guest IS backed up"
+t_like "$( restic_calls )" "stdin-filename db01/root.zfs" "its root still goes off-site"
+t_unlike "$( restic_calls )" "stdin-filename db01/dsk1.vhd.zfs" "the excluded disk does not"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "not sent off-site \(backup_exclude\)" \
+    "and the run says which dataset it held back"
+t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^snapshot -r pool0/db01@seance-alpha-" \
+    "THE SNAPSHOT IS STILL RECURSIVE: the excluded disk is still snapshotted, so repl and promote are untouched"
+
+write_conf "guest_db01_backup_exclude=dsk1.vhd"; world
+run_backup --guest db01 --dry-run
+t_like "${OUT}" "would SKIP pool0/db01/dsk1.vhd \(backup_exclude\)" \
+    "the dry run names what the exclusion takes out, so it can be confirmed before a night rides on it"
+t_like "${OUT}" "would snapshot pool0/db01 and stream it as db01/root.zfs" "while the rest still would be sent"
+
+# A DEAD EXEMPTION MUST NOT PASS AS A WORKING ONE. dsk9.vhd matches nothing;
+# naively that silently sends the churn it was added to stop and still says ok.
+write_conf "guest_db01_backup_exclude=dsk9.vhd"; world
+run_backup --guest db01
+t_is "${RC}" "0" "an exclusion that matches nothing does not fail the run"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "backup_exclude names dsk9.vhd, which is not a dataset of this guest" \
+    "but it is said out loud, with the consequence named"
+t_like "$( restic_calls )" "stdin-filename db01/dsk1.vhd.zfs" \
+    "and the disk it failed to name is still sent, which is why the warning matters"
 t_like "$( restic_calls | tail -n 1 )" "jails-system/db01 .*jails-system/arc01" "but the node step still carries every registration, skipped guests included"
 
 # ---------------------------------------------------------------------------

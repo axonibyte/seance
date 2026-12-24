@@ -41,3 +41,4 @@ guest db01 inherited staleness_max 90
 guest db01 unset heir
 guest db01 override heir2 alpha
 guest db01 unset backup
+guest db01 unset backup_exclude

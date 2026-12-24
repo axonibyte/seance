@@ -376,6 +376,65 @@ backup_stream_name()
     printf '%s/%s.zfs\n' "${_guest}" "$( printf '%s' "${_rel}" | sed -e 's,/,__,g' )"
 }
 
+# backup_dataset_excluded <guest> <root> <dataset>
+#
+# rc 0 when this dataset is named by guest_<g>_backup_exclude. The VALUE is a
+# dataset TAIL relative to the guest's root -- "dsk2.vhd" -- and not a full
+# dataset name, so one line is right on every node whatever its pool is called,
+# and not a stream name either, because what an operator reads out of `zfs list`
+# is the tail. The tail is derived here exactly as backup_stream_name derives
+# it, so there is ONE definition of what a dataset's tail is and the knob cannot
+# drift from the name it skips.
+#
+# THE ROOT IS NEVER EXCLUDED by this knob, whatever the configuration says: a
+# guest with no root stream is a guest that is not backed up, and there is
+# already a way to say that (guest_<g>_backup=no). conf validation refuses the
+# spelling; this refuses the effect.
+backup_dataset_excluded()
+{
+    local _guest _root _ds _rel _w
+
+    _guest=$1; _root=$2; _ds=$3
+
+    [ "${_ds}" = "${_root}" ] && return 1
+    _rel=${_ds#"${_root}"/}
+    for _w in $( conf_get "guest_${_guest}_backup_exclude" "" ); do
+        [ "${_w}" = "${_rel}" ] && return 0
+    done
+    return 1
+}
+
+# backup_exclude_audit <guest> <root> <datasets-file>
+#
+# Say so when an exclusion matches NOTHING. Without this the knob's worst
+# failure is silent: `backup_exclude=dsk2` against a dataset called dsk2.vhd
+# skips nothing, sends the churn it was added to stop, and still reports ok --
+# a dead exemption wearing a working gate's costume. The run says it out loud
+# instead, naming the word and the consequence.
+backup_exclude_audit()
+{
+    local _guest _root _file _w _ds _hit
+
+    _guest=$1; _root=$2; _file=$3
+
+    for _w in $( conf_get "guest_${_guest}_backup_exclude" "" ); do
+        _hit=0
+        while IFS= read -r _ds || [ -n "${_ds}" ]; do
+            [ -n "${_ds}" ] || continue
+            [ "${_ds}" = "${_root}" ] && continue
+            if [ "${_ds#"${_root}"/}" = "${_w}" ]; then
+                _hit=1
+                break
+            fi
+        done < "${_file}"
+        if [ "${_hit}" -eq 0 ]; then
+            seance_log warning "backup ${_guest}: backup_exclude names ${_w}," \
+                "which is not a dataset of this guest -- it skipped nothing, so" \
+                "whatever it was meant to keep off-site is being sent"
+        fi
+    done
+}
+
 # backup_stream <guest> <dataset> <short> <name> <label> <self>
 #
 # One dataset's snapshot as a PLAIN full stream into restic. Plain -- not a
@@ -471,9 +530,18 @@ backup_guest()
         return 1
     }
 
+    backup_exclude_audit "${_guest}" "${_root}" "${_tmp}/datasets"
+
     if [ "${_dry}" -eq 1 ]; then
         while IFS= read -r _ds || [ -n "${_ds}" ]; do
             [ -n "${_ds}" ] || continue
+            # The dry run says which datasets the exclusion takes out, because
+            # that is where an operator confirms the knob bites BEFORE trusting
+            # a night to it.
+            if backup_dataset_excluded "${_guest}" "${_root}" "${_ds}"; then
+                printf '  would SKIP %s (backup_exclude)\n' "${_ds}"
+                continue
+            fi
             _name=$( backup_stream_name "${_guest}" "${_root}" "${_ds}" )
             printf '  would snapshot %s and stream it as %s (host %s, tags guest=%s node=%s)\n' \
                 "${_ds}" "${_name}" "${_label}" "${_guest}" "${_self}"
@@ -487,6 +555,13 @@ backup_guest()
     _failed=0
     while IFS= read -r _ds || [ -n "${_ds}" ]; do
         [ -n "${_ds}" ] || continue
+        # Excluded datasets are still SNAPSHOTTED above (the snapshot is
+        # recursive and repl's retention governs it) and still replicate and
+        # still fail over; only the off-site stream skips them.
+        if backup_dataset_excluded "${_guest}" "${_root}" "${_ds}"; then
+            seance_log info "backup ${_guest}: ${_ds} not sent off-site (backup_exclude)"
+            continue
+        fi
         _name=$( backup_stream_name "${_guest}" "${_root}" "${_ds}" )
         backup_stream "${_guest}" "${_ds}" "${_short}" "${_name}" "${_label}" "${_self}" || _failed=1
     done < "${_tmp}/datasets"

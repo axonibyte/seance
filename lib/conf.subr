@@ -43,7 +43,7 @@
 # CONF_FLEET_KEYS is also conf_dump's order.
 CONF_FLEET_KEYS="cadence retention_recent retention_hourly staleness_max skew_tolerance debounce fence_timeout ssh_user ssh_port ssh_extra_opts standby_root notify_cmd witness carp_interface carp_pass auto standalone backup_repo backup_password_file backup_ssh_key backup_ssh_opts backup_node_repo backup_node_password_file backup_node_ssh_key backup_node_ssh_opts backup_restic backup_label backup_node_paths backup_keep_daily backup_keep_weekly backup_keep_monthly backup_keep_yearly"
 CONF_NODE_KEYS="nodename mgmt heir heir2 fence_driver fence_target standby_root vhid vhid_ip auto_promote carp_interface"
-CONF_GUEST_KEYS="cadence staleness_max heir heir2 backup"
+CONF_GUEST_KEYS="cadence staleness_max heir heir2 backup backup_exclude"
 
 # Fleet keys whose value is computed from other configuration when unset.
 CONF_DERIVED_KEYS="staleness_max"
@@ -977,6 +977,62 @@ _conf_check_guest()
             *) _conf_problem "guest ${_g}: backup must be yes or no" ;;
         esac
     fi
+
+    # backup_exclude keeps ONE DATASET of a guest off the off-site copy while
+    # the guest itself is still backed up. Its value is a dataset TAIL relative
+    # to the guest's root ("dsk2.vhd"), space separated for more than one. The
+    # spellings refused here are the ones that would otherwise do damage
+    # quietly: an empty value reads as "exclude nothing" but means the line was
+    # meant to say something; a full dataset path is not portable to a node
+    # whose pool is named differently and would simply match nothing; and a
+    # value that names the guest's ROOT is a request not to back the guest up
+    # at all, which has its own setting and should not be reachable by a word
+    # in a list. A tail that names no dataset cannot be seen from here -- the
+    # platform is not asked during a config check -- so the RUN reports that
+    # one (backup_exclude_audit).
+    if conf_has "guest_${_g}_backup_exclude"; then
+        _conf_check_backup_exclude "${_g}"
+    fi
+}
+
+# _conf_check_backup_exclude <guest>
+_conf_check_backup_exclude()
+{
+    local _g _v _w
+
+    _g=$1
+    _v=$( conf_get "guest_${_g}_backup_exclude" "" )
+
+    if [ -z "${_v}" ]; then
+        _conf_problem "guest ${_g}: backup_exclude is set to nothing;" \
+            "remove the line rather than leaving it empty"
+        return 0
+    fi
+
+    if [ "$( conf_get "guest_${_g}_backup" yes )" = "no" ]; then
+        _conf_problem "guest ${_g}: backup_exclude is set and backup=no, so it" \
+            "excludes nothing from a guest that is not backed up at all;" \
+            "keep one of the two"
+    fi
+
+    for _w in ${_v}; do
+        case "${_w}" in
+            /*)
+                _conf_problem "guest ${_g}: backup_exclude ${_w} is a path;" \
+                    "it takes a dataset tail relative to the guest's root," \
+                    "e.g. dsk2.vhd"
+                ;;
+            "${_g}")
+                _conf_problem "guest ${_g}: backup_exclude ${_w} names the" \
+                    "guest's own root; to skip the whole guest set" \
+                    "guest_${_g}_backup=no"
+                ;;
+            *@*)
+                _conf_problem "guest ${_g}: backup_exclude ${_w} names a" \
+                    "snapshot; it takes a dataset tail"
+                ;;
+        esac
+    done
 }
 
 # _conf_check_backup
