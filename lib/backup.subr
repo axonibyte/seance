@@ -480,14 +480,29 @@ backup_volume_read()
 
 # backup_props <dataset> <short> <file>
 #
-# The dataset's own properties -- local and received, never inherited or
-# default -- as "<property>\t<value>" lines, read from the SNAPSHOT so they are
-# the values the bytes were taken under. These are what a restore needs before
-# it can recreate the dataset: volsize and volblocksize for a volume,
-# mountpoint and compression for either. rc 0 ok, 1 unreadable.
+# What a restore needs to recreate the dataset before it fills it, as
+# "<property>\t<value>" lines: every property set on the DATASET itself (local
+# or received), plus the four that shape the bytes whatever their source --
+# volsize and volblocksize (a volume cannot be created without them, and
+# volblocksize is creation-time, so zfs reports its source as "-"),
+# recordsize and compression. Read from the dataset and not from its
+# snapshot, deliberately: a filesystem's snapshot carries no mountpoint and a
+# "-s local" read of it is EMPTY (measured 2026-12-31 on the first staged
+# run), and properties do not change between the instant of the snapshot
+# and this read. <short> is accepted for the call's shape and unused. rc 0 ok,
+# 1 unreadable.
 backup_props()
 {
-    zfs get -Hp -o property,value -s local,received all "${1:?}@${2:?}" > "${3:?}" 2>/dev/null
+    local _ds _file _tmp
+
+    _ds=${1:?}; _file=${3:?}
+    _tmp=$( seance_tmpdir ) || return 1
+    zfs get -Hp -o property,value -s local,received all "${_ds}" > "${_tmp}/props.local" 2>/dev/null || return 1
+    zfs get -Hp -o property,value volsize,volblocksize,recordsize,compression "${_ds}" > "${_tmp}/props.shape" 2>/dev/null || return 1
+    # A property with no value for this type (volsize on a filesystem) prints
+    # "-" and is dropped; one already listed as local wins, listed once.
+    awk -F'\t' '$2 != "-" && !seen[$1]++ { print }' "${_tmp}/props.local" "${_tmp}/props.shape" > "${_file}" || return 1
+    [ -s "${_file}" ]
 }
 
 # backup_dataset_excluded <guest> <root> <dataset>
@@ -590,7 +605,7 @@ backup_stream()
         return 1
     }
     if ! backup_props "${_ds}" "${_short}" "${_props}"; then
-        seance_log err "backup ${_guest}: the properties of ${_ds}@${_short} could not be read; without them the bytes cannot be put back on a dataset"
+        seance_log err "backup ${_guest}: the properties of ${_ds} could not be read; without them the bytes cannot be put back on a dataset"
         return 1
     fi
 

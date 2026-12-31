@@ -93,9 +93,19 @@ case "$*" in
         exit 0 ;;
     "get -H -o value type "*) case "$*" in *dsk1.vhd*) echo volume ;; *) echo filesystem ;; esac; exit 0 ;;
     "get -Hp -o property,value -s local,received all "*)
+        # Only what is SET on the dataset: a volume's volsize, a filesystem's
+        # mountpoint. compression is inherited from the pool here and
+        # volblocksize is creation-time, so neither has a local source.
         [ "${WORLD_ZFS_PROPS:-ok}" = fail ] && exit 1
-        printf 'compression\tlz4\n'
-        case "$*" in *dsk1.vhd*) printf 'volsize\t42949672960\nvolblocksize\t32768\n' ;; *) printf 'mountpoint\t/usr/jails/jails-data/x\n' ;; esac
+        case "$*" in *@*) exit 0 ;; esac
+        case "$*" in *dsk1.vhd*) printf 'volsize\t42949672960\n' ;; *) printf 'mountpoint\t/usr/jails/jails-data/x\n' ;; esac
+        exit 0 ;;
+    "get -Hp -o property,value volsize,volblocksize,recordsize,compression "*)
+        [ "${WORLD_ZFS_PROPS:-ok}" = fail ] && exit 1
+        case "$*" in
+            *dsk1.vhd*) printf 'volsize\t42949672960\nvolblocksize\t32768\nrecordsize\t-\ncompression\tlz4\n' ;;
+            *) printf 'volsize\t-\nvolblocksize\t-\nrecordsize\t131072\ncompression\tlz4\n' ;;
+        esac
         exit 0 ;;
     "clone -o readonly=on "*)
         case "${WORLD_ZFS_CLONE:-ok}" in fail) exit 1 ;; fail:*) case "$*" in *"${WORLD_ZFS_CLONE#fail:}"*) exit 1 ;; esac ;; esac
@@ -249,7 +259,7 @@ run_backup()
 
 restic_calls() { grep -v '^stdin ' "${WORLD_DIR}/restic.log" 2>/dev/null; }
 
-t_plan 132
+t_plan 134
 
 # ---------------------------------------------------------------------------
 # A plain run: the two running guests, arc01 stopped at home with peers alive
@@ -293,7 +303,9 @@ t_rc 1 "RESTIC_PASSWORD was never in restic's environment" -- test -s "${WORLD_D
 t_unlike "$( cat "${WORLD_DIR}/restic.log" )" "hunter2" "the password text is not on any restic argument"
 t_is "$( sort -u "${WORLD_DIR}/restic.pwfile" )" "${PW}" "restic was handed the password FILE, every time"
 t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^snapshot -r pool0/web01@seance-alpha-[0-9]*T[0-9]*Z$" "the snapshot is recursive, in this node's lineage"
-t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^get -Hp -o property,value -s local,received all pool0/web01@seance-alpha-" "the properties are read from the SNAPSHOT, local and received only"
+t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^get -Hp -o property,value -s local,received all pool0/web01$" "the properties set on the dataset are read from the DATASET, not its snapshot (a filesystem snapshot carries no mountpoint)"
+t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^get -Hp -o property,value volsize,volblocksize,recordsize,compression pool0/db01/dsk1.vhd$" "and the four that shape the bytes whatever their source, since volblocksize has none"
+t_is "$( grep -c '^stdin 55 bytes' "${WORLD_DIR}/restic.log" )" "1" "the volume's .props carries volsize, volblocksize and compression and not the filesystem-only line (55 bytes: volsize, volblocksize, compression)"
 t_unlike "$( cat "${WORLD_DIR}/zfs.log" )" "^destroy .*@" "nothing here destroys a snapshot: the only destroys are of clones"
 
 M="${SEANCE_BACKUP_METRICS}"
@@ -549,7 +561,7 @@ t_rc 1 "and dd was never run against anything" -- test -e "${WORLD_DIR}/dd.log"
 write_conf; world; WORLD_ZFS_PROPS=fail; export WORLD_ZFS_PROPS
 run_backup --guest web01
 t_is "${RC}" "1" "unreadable properties fail the guest"
-t_like "$( cat "${WORLD_DIR}/stderr" )" "the properties of pool0/web01@seance-alpha-.* could not be read; without them the bytes cannot be put back on a dataset" "and say why"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "the properties of pool0/web01 could not be read; without them the bytes cannot be put back on a dataset" "and say why"
 t_unlike "$( cat "${WORLD_DIR}/zfs.log" )" "^clone" "and nothing was cloned for it"
 
 # A LEFTOVER CLONE from a killed run is swept first, out loud: it pins a
