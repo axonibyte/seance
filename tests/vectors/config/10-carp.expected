@@ -25,6 +25,7 @@ fleet unset backup_node_ssh_key
 fleet unset backup_node_ssh_opts
 fleet default backup_restic restic
 fleet default backup_label seance
+fleet default backup_mount_root /var/run/seance/backup
 fleet default backup_node_paths /etc /usr/local/etc /boot/loader.conf /var/cron/tabs
 fleet default backup_keep_daily 7
 fleet default backup_keep_weekly 4

@@ -49,11 +49,14 @@ case " $* " in
 esac
 case "${WORLD_RESTIC:-ok}" in
     fail) echo "Fatal: unable to open repository" >&2; exit 1 ;;
+    failpath:*)
+        # One named dataset's upload fails, every time: the substring names it.
+        case " $* " in *"${WORLD_RESTIC#failpath:}"*) echo "Fatal: unable to open repository" >&2; exit 1 ;; esac ;;
     failonce)
         # The measured transient: the repository is fine, the sftp session is
-        # not. Fails the first stream upload of the run only.
+        # not. Fails the first upload of the run only.
         case " $* " in
-            *" --stdin "*)
+            *" backup "*)
                 if [ ! -f "${WORLD_DIR}/restic.failedonce" ]; then
                     : > "${WORLD_DIR}/restic.failedonce"
                     echo "Fatal: unable to open repository: unable to start the sftp session, error: error receiving version packet from server: server unexpectedly closed connection: unexpected EOF" >&2
@@ -67,7 +70,12 @@ EOF2
 
 # zfs: the snapshot either succeeds, or (WORLD_ZFS_SNAP=exists) fails because
 # the instant is already taken, in which case the listing confirms every
-# dataset carries it. send prints a known number of bytes.
+# dataset carries it. The world's datasets: pool0/web01, pool0/db01 and
+# pool0/arc01 are filesystems, pool0/db01/dsk1.vhd is a volume; jails-data
+# lives on pool0. A clone of a volume CREATES its device file under
+# $BACKUP_ZVOL_DIR and a destroy removes it, so dd reads what the clone made
+# and nothing else. Properties come back as the real `zfs get -Hp` would print
+# them.
 cat > "${SHIM}/zfs" <<'EOF2'
 set -u
 printf '%s\n' "$*" >> "${WORLD_DIR}/zfs.log"
@@ -77,9 +85,40 @@ case "$*" in
         [ "${WORLD_ZFS_SNAP:-ok}" = fail ] && { echo "cannot create snapshot: permission denied" >&2; exit 1; }
         exit 0 ;;
     "list -H -o name "*"@"*) [ "${WORLD_ZFS_SNAP:-ok}" = exists ] && exit 0; exit 1 ;;
-    "send -c -p "*) head -c 4096 /dev/zero; case "${WORLD_ZFS_SEND:-ok}" in fail) exit 1 ;; fail:*) case "$*" in *"${WORLD_ZFS_SEND#fail:}"*) exit 1 ;; esac ;; esac; exit 0 ;;
+    "list -H -o name "*"/jails-data") echo pool0; exit 0 ;;
+    "list -H -o name pool0/seance-backup") exit 0 ;;
+    "list -H -o name -r pool0/seance-backup")
+        echo pool0/seance-backup
+        [ -n "${WORLD_LEFTOVER:-}" ] && echo "pool0/seance-backup/${WORLD_LEFTOVER}"
+        exit 0 ;;
+    "get -H -o value type "*) case "$*" in *dsk1.vhd*) echo volume ;; *) echo filesystem ;; esac; exit 0 ;;
+    "get -Hp -o property,value -s local,received all "*)
+        [ "${WORLD_ZFS_PROPS:-ok}" = fail ] && exit 1
+        printf 'compression\tlz4\n'
+        case "$*" in *dsk1.vhd*) printf 'volsize\t42949672960\nvolblocksize\t32768\n' ;; *) printf 'mountpoint\t/usr/jails/jails-data/x\n' ;; esac
+        exit 0 ;;
+    "clone -o readonly=on "*)
+        case "${WORLD_ZFS_CLONE:-ok}" in fail) exit 1 ;; fail:*) case "$*" in *"${WORLD_ZFS_CLONE#fail:}"*) exit 1 ;; esac ;; esac
+        for a in "$@"; do last=$a; done
+        case "$*" in *"volmode=dev"*) mkdir -p "${BACKUP_ZVOL_DIR}/${last%/*}"; head -c 4096 /dev/zero > "${BACKUP_ZVOL_DIR}/${last}" ;; esac
+        exit 0 ;;
+    "destroy "*) for a in "$@"; do last=$a; done; rm -f "${BACKUP_ZVOL_DIR}/${last}" 2>/dev/null; exit 0 ;;
+    "create -o mountpoint=none -o canmount=off pool0/seance-backup") exit 0 ;;
     *) echo "unexpected zfs $*" >&2; exit 1 ;;
 esac
+EOF2
+
+# dd: reads the device the clone made; WORLD_DD=fail is a read error after
+# restic has already been handed bytes, which is the failure the rc capture
+# exists for.
+cat > "${SHIM}/dd" <<'EOF2'
+set -u
+printf '%s\n' "$*" >> "${WORLD_DIR}/dd.log"
+src=""; for a in "$@"; do case "$a" in if=*) src=${a#if=} ;; esac; done
+[ -f "${src}" ] || { echo "dd: ${src}: No such file or directory" >&2; exit 1; }
+cat "${src}"
+[ "${WORLD_DD:-ok}" = fail ] && exit 1
+exit 0
 EOF2
 
 # recordsleep: stands in for sleep(1) in the stream retry and writes each delay
@@ -155,6 +194,7 @@ backup_password_file=${PW}
 backup_ssh_key=${CONF_DIR}/key
 backup_ssh_opts=-o UserKnownHostsFile=${CONF_DIR}/kh
 backup_node_paths=${CONF_DIR} /nonexistent/path
+backup_mount_root=${CONF_DIR}/mnt
 EOF2
         for _l in "$@"; do printf '%s\n' "${_l}"; done
     } > "${CONF}"
@@ -165,7 +205,11 @@ world()
 {
     WORLD_DIR=$( t_tmpdir ); export WORLD_DIR
     WORLD_SSH_ALIVE="bravo-mgmt.example.net charlie-mgmt.example.net"; export WORLD_SSH_ALIVE
-    WORLD_RESTIC=ok; WORLD_ZFS_SNAP=ok; WORLD_ZFS_SEND=ok; export WORLD_RESTIC WORLD_ZFS_SNAP WORLD_ZFS_SEND
+    WORLD_RESTIC=ok; WORLD_ZFS_SNAP=ok; WORLD_DD=ok; WORLD_ZFS_CLONE=ok; WORLD_ZFS_PROPS=ok; WORLD_LEFTOVER=""; export WORLD_RESTIC WORLD_ZFS_SNAP WORLD_DD WORLD_ZFS_CLONE WORLD_ZFS_PROPS WORLD_LEFTOVER
+    # The clone's device: the zfs shim creates it where backup_volume_read
+    # looks, which is this directory rather than /dev/zvol (a seam, like the
+    # sleep below).
+    BACKUP_ZVOL_DIR="${WORLD_DIR}/zvol"; export BACKUP_ZVOL_DIR; mkdir -p "${BACKUP_ZVOL_DIR}"
     # The retry's wait is injected so the suite never sits in sleep(1), and it
     # RECORDS what it was asked to wait -- a backoff whose delays are thrown
     # away is only a claim. The attempt count and the base are left at the
@@ -205,7 +249,7 @@ run_backup()
 
 restic_calls() { grep -v '^stdin ' "${WORLD_DIR}/restic.log" 2>/dev/null; }
 
-t_plan 107
+t_plan 132
 
 # ---------------------------------------------------------------------------
 # A plain run: the two running guests, arc01 stopped at home with peers alive
@@ -221,17 +265,27 @@ t_like "${OUT}" "backup node: ok" "the node step ran"
 t_like "${OUT}" "backup: 3 ok, 0 failed, 0 skipped, node ok$" "and the summary counts"
 
 t_is "$( grep -c 'placement --hosted' "${WORLD_DIR}/ssh.log" )" "2" "both living peers were asked what they host, once each"
-t_is "$( restic_calls | grep -c 'backup --stdin --stdin-filename' )" "4" "four streams reached restic: one per dataset (web01, db01 and its disk, arc01)"
-t_like "$( restic_calls )" "archives/site/cluster	-o sftp.command=ssh -i ${CONF_DIR}/key -o UserKnownHostsFile=${CONF_DIR}/kh backup@archive.example.net -s sftp backup --stdin --stdin-filename web01/root.zfs --host seance --tag guest=web01 --tag node=alpha" \
-    "a root stream is named <guest>/root.zfs, labelled and tagged, over the configured sftp command"
-t_like "$( restic_calls )" "stdin-filename db01/root.zfs --host seance --tag guest=db01" "a bhyve guest's root dataset is one stream"
-t_like "$( restic_calls )" "stdin-filename db01/dsk1.vhd.zfs --host seance --tag guest=db01" "and its disk volume another, named under the guest"
-t_is "$( grep -c '^stdin 4096 bytes' "${WORLD_DIR}/restic.log" )" "4" "and every stream's bytes arrived on restic's stdin"
+MROOT="${CONF_DIR}/mnt"
+t_is "$( restic_calls | grep -c ' backup ' )" "9" "nine uploads reached restic: three filesystem trees with their properties, one volume image, its properties, three registrations, the node step"
+t_like "$( restic_calls )" "archives/site/cluster	-o sftp.command=ssh -i ${CONF_DIR}/key -o UserKnownHostsFile=${CONF_DIR}/kh backup@archive.example.net -s sftp backup ${MROOT}/web01/root ${MROOT}/web01/root.props --host seance --tag guest=web01 --tag node=alpha" \
+    "a filesystem is backed up AS FILES from its read-only clone mounted at <mount root>/<guest>/root, with its properties beside it, labelled and tagged, over the configured sftp command"
+t_like "$( restic_calls )" "backup ${MROOT}/db01/root ${MROOT}/db01/root.props --host seance --tag guest=db01" "a bhyve guest's root dataset the same way"
+t_like "$( restic_calls )" "backup --stdin --stdin-filename db01/dsk1.vhd.img --host seance --tag guest=db01" "and its disk volume as raw BYTES on stdin, named <guest>/<tail>.img"
+t_like "$( restic_calls )" "backup --stdin --stdin-filename db01/dsk1.vhd.props --host seance --tag guest=db01" "with the volume's properties as their own small upload"
+t_is "$( grep -c '^stdin 4096 bytes' "${WORLD_DIR}/restic.log" )" "1" "the image's bytes are the clone device's bytes, every one of them"
+t_like "$( cat "${WORLD_DIR}/dd.log" )" "^if=${WORLD_DIR}/zvol/pool0/seance-backup/db01__dsk1.vhd bs=1m$" "read by dd from the CLONE's device, never the live volume's"
 t_unlike "$( cat "${WORLD_DIR}/restic.log" "${WORLD_DIR}/zfs.log" )" "(^|[ 	])-R([ 	]|$)" "no replication package anywhere: -R appears in neither restic's nor zfs's arguments"
-t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^send -c -p pool0/db01/dsk1.vhd@seance-alpha-" "each dataset is a plain full stream with its properties"
+t_unlike "$( cat "${WORLD_DIR}/zfs.log" )" "^send " "NO zfs send anywhere: a send stream carries the snapshot GUID in every record and deduplicates nothing (measured 2026-12-30)"
+t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^clone -o readonly=on -o volmode=dev pool0/db01/dsk1.vhd@seance-alpha-[0-9T]*Z pool0/seance-backup/db01__dsk1.vhd$" "the volume is cloned read-only as a bare device under the clone root"
+t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^clone -o readonly=on -o mountpoint=${MROOT}/web01/root pool0/web01@seance-alpha-[0-9T]*Z pool0/seance-backup/web01__root$" "a filesystem is cloned read-only and mounted at its stable path"
+t_is "$( grep -c '^clone ' "${WORLD_DIR}/zfs.log" )" "4" "four clones, one per dataset"
+t_is "$( grep -c '^destroy pool0/seance-backup/' "${WORLD_DIR}/zfs.log" )" "4" "and four destroys: every clone is gone before the run ends"
+t_rc 1 "the volume clone's device is gone with it" -- test -e "${WORLD_DIR}/zvol/pool0/seance-backup/db01__dsk1.vhd"
+t_rc 1 "and the properties files do not outlive the run" -- test -e "${MROOT}/db01/dsk1.vhd.props"
 t_like "$( restic_calls )" "backup ${SEANCE_MOCK_WORKDIR}/jails-system/web01 --host seance --tag guest=web01" "the registration directory follows the stream"
-t_like "$( restic_calls | tail -n 1 )" "^sftp:backup@archive.example.net:archives/site/cluster	.* backup ${CONF_DIR} ${SEANCE_MOCK_WORKDIR}/jails-system/web01 ${SEANCE_MOCK_WORKDIR}/jails-system/db01 ${SEANCE_MOCK_WORKDIR}/jails-system/arc01 .*/packages.txt --host alpha --tag node=alpha$" \
-    "the node step carries the node paths that exist, every registration and the package list, to the guest repository when no node repository is set"
+t_like "$( restic_calls | tail -n 1 )" "^sftp:backup@archive.example.net:archives/site/cluster	.* backup ${CONF_DIR} ${SEANCE_MOCK_WORKDIR}/jails-system/web01 ${SEANCE_MOCK_WORKDIR}/jails-system/db01 ${SEANCE_MOCK_WORKDIR}/jails-system/arc01 ${SEANCE_STATE_DIR}/packages.txt --host alpha --tag node=alpha$" \
+    "the node step carries the node paths that exist, every registration and the package list AT A STABLE PATH, to the guest repository when no node repository is set"
+t_unlike "$( restic_calls | tail -n 1 )" "/seance\.[A-Za-z0-9]*/packages.txt" "the package list is not under the run's temporary directory: a path that changes every run makes every node snapshot its own group, which the keep policy keeps forever"
 t_unlike "$( restic_calls )" "/nonexistent/path" "a node path that does not exist is left out"
 t_like "$( cat "${WORLD_DIR}/stderr" )" "warning: backup node: /nonexistent/path does not exist here and is left out" "and the warning says so"
 t_is "$( grep -c forget "${WORLD_DIR}/restic.log" )" "0" "no forget without --prune"
@@ -239,8 +293,8 @@ t_rc 1 "RESTIC_PASSWORD was never in restic's environment" -- test -s "${WORLD_D
 t_unlike "$( cat "${WORLD_DIR}/restic.log" )" "hunter2" "the password text is not on any restic argument"
 t_is "$( sort -u "${WORLD_DIR}/restic.pwfile" )" "${PW}" "restic was handed the password FILE, every time"
 t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^snapshot -r pool0/web01@seance-alpha-[0-9]*T[0-9]*Z$" "the snapshot is recursive, in this node's lineage"
-t_like "$( cat "${WORLD_DIR}/zfs.log" )" "send -c -p pool0/web01@seance-alpha-" "and the send is a plain compressed stream with properties"
-t_unlike "$( cat "${WORLD_DIR}/zfs.log" )" "destroy" "nothing here destroys a snapshot"
+t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^get -Hp -o property,value -s local,received all pool0/web01@seance-alpha-" "the properties are read from the SNAPSHOT, local and received only"
+t_unlike "$( cat "${WORLD_DIR}/zfs.log" )" "^destroy .*@" "nothing here destroys a snapshot: the only destroys are of clones"
 
 M="${SEANCE_BACKUP_METRICS}"
 t_like "$( cat "${M}" )" "^seance_backup_last_run_timestamp_seconds [0-9]*$" "metrics: the run is stamped"
@@ -282,7 +336,7 @@ t_is "${RC}" "0" "skips are not failures"
 t_like "${OUT}" "backup db01: skip \(backup=no in the configuration\)" "backup=no is honoured and said"
 t_like "${OUT}" "backup arc01: skip \(hosted and running on bravo, which sends it\)" "a stopped home guest that bravo runs is bravo's to send"
 t_like "${OUT}" "backup: 1 ok, 0 failed, 2 skipped, node ok$" "summary"
-t_is "$( restic_calls | grep -c 'stdin-filename' )" "1" "only web01 streamed"
+t_is "$( restic_calls | grep -c "backup ${MROOT}/" )" "1" "only web01's tree was sent"
 
 # ---------------------------------------------------------------------------
 # backup_exclude: ONE dataset off the off-site copy, the guest still backed up
@@ -296,8 +350,9 @@ write_conf "guest_db01_backup_exclude=dsk1.vhd"; world
 run_backup --guest db01
 t_is "${RC}" "0" "a guest with an excluded dataset still succeeds"
 t_like "${OUT}" "backup db01: ok" "and is ok, not skipped: the guest IS backed up"
-t_like "$( restic_calls )" "stdin-filename db01/root.zfs" "its root still goes off-site"
-t_unlike "$( restic_calls )" "stdin-filename db01/dsk1.vhd.zfs" "the excluded disk does not"
+t_like "$( restic_calls )" "backup ${MROOT}/db01/root " "its root still goes off-site"
+t_unlike "$( restic_calls )" "stdin-filename db01/dsk1.vhd" "the excluded disk does not"
+t_unlike "$( cat "${WORLD_DIR}/zfs.log" )" "^clone .*dsk1.vhd" "and is not even cloned"
 t_like "$( cat "${WORLD_DIR}/stderr" )" "not sent off-site \(backup_exclude\)" \
     "and the run says which dataset it held back"
 t_like "$( cat "${WORLD_DIR}/zfs.log" )" "^snapshot -r pool0/db01@seance-alpha-" \
@@ -307,7 +362,7 @@ write_conf "guest_db01_backup_exclude=dsk1.vhd"; world
 run_backup --guest db01 --dry-run
 t_like "${OUT}" "would SKIP pool0/db01/dsk1.vhd \(backup_exclude\)" \
     "the dry run names what the exclusion takes out, so it can be confirmed before a night rides on it"
-t_like "${OUT}" "would snapshot pool0/db01 and stream it as db01/root.zfs" "while the rest still would be sent"
+t_like "${OUT}" "would snapshot pool0/db01, clone it read-only and send it as db01/root \(bytes or files, by type\) with db01/root.props" "while the rest still would be sent"
 
 # A DEAD EXEMPTION MUST NOT PASS AS A WORKING ONE. dsk9.vhd matches nothing;
 # naively that silently sends the churn it was added to stop and still says ok.
@@ -316,7 +371,7 @@ run_backup --guest db01
 t_is "${RC}" "0" "an exclusion that matches nothing does not fail the run"
 t_like "$( cat "${WORLD_DIR}/stderr" )" "backup_exclude names dsk9.vhd, which is not a dataset of this guest" \
     "but it is said out loud, with the consequence named"
-t_like "$( restic_calls )" "stdin-filename db01/dsk1.vhd.zfs" \
+t_like "$( restic_calls )" "stdin-filename db01/dsk1.vhd.img" \
     "and the disk it failed to name is still sent, which is why the warning matters"
 t_like "$( restic_calls | tail -n 1 )" "jails-system/db01 .*jails-system/arc01" "but the node step still carries every registration, skipped guests included"
 
@@ -385,6 +440,7 @@ node_alpha_mgmt=alpha-mgmt.example.net
 backup_repo=sftp:backup@archive.example.net:archives/one
 backup_password_file=${PW}
 backup_node_paths=${CONF_DIR}
+backup_mount_root=${CONF_DIR}/mnt
 EOF2
 conf_load "${CONF}" || { echo "the standalone configuration did not load" >&2; exit 2; }
 world
@@ -393,7 +449,8 @@ t_is "${RC}" "0" "a standalone node's run exits 0"
 t_like "${OUT}" "backup arc01: ok \(stopped at home, standalone node\)" "a stopped guest is its own: there is nobody else"
 t_like "${OUT}" "backup: 3 ok, 0 failed, 0 skipped, node ok$" "all three guests sent"
 t_rc 1 "and no ssh at all: no probe, no hosted question" -- test -e "${WORLD_DIR}/ssh.log"
-t_is "$( restic_calls | grep -c 'stdin-filename' )" "4" "four streams reached restic: every dataset of the three guests"
+t_is "$( restic_calls | grep -c "backup ${MROOT}/" )" "3" "three trees reached restic: every filesystem of the three guests"
+t_is "$( restic_calls | grep -c 'stdin-filename db01/dsk1.vhd.img' )" "1" "and the one volume as an image"
 
 # ---------------------------------------------------------------------------
 # Dry run: says, asks nobody, sends nothing
@@ -402,8 +459,9 @@ write_conf; world
 run_backup --dry-run
 t_is "${RC}" "0" "a dry run exits 0"
 t_like "${OUT}" "backup arc01: would send \(stopped at home \(peer check skipped: dry run\)\)" "a dry run says the peer check did not happen"
-t_like "${OUT}" "would snapshot pool0/web01 and stream it as web01/root.zfs \(host seance, tags guest=web01 node=alpha\)" "and what it would stream"
-t_like "${OUT}" "would snapshot pool0/db01/dsk1.vhd and stream it as db01/dsk1.vhd.zfs" "every dataset, named as it will be stored"
+t_like "${OUT}" "would snapshot pool0/web01, clone it read-only and send it as web01/root \(bytes or files, by type\) with web01/root.props \(host seance, tags guest=web01 node=alpha\)" "and what it would send"
+t_like "${OUT}" "would snapshot pool0/db01/dsk1.vhd, clone it read-only and send it as db01/dsk1.vhd \(bytes or files, by type\) with db01/dsk1.vhd.props" "every dataset, named as it will be stored"
+t_unlike "$( cat "${WORLD_DIR}/zfs.log" 2>/dev/null )" "clone" "a dry run clones nothing"
 t_like "${OUT}" "backup: dry run, 3 guest\(s\) would be sent, 0 skipped, 0 cannot be decided; nothing was sent, no peer was asked$" "the summary says so"
 t_rc 1 "no ssh at all" -- test -e "${WORLD_DIR}/ssh.log"
 t_rc 1 "no restic at all" -- test -e "${WORLD_DIR}/restic.log"
@@ -434,10 +492,11 @@ write_conf; world; WORLD_RESTIC=fail; export WORLD_RESTIC
 run_backup --guest web01
 t_is "${RC}" "1" "restic failing fails the run"
 t_like "${OUT}" "backup web01: FAIL \(see the log\)" "and the guest line says FAIL"
-t_like "$( cat "${WORLD_DIR}/stderr" )" "restic backup of web01/root.zfs failed \(rc 1\): Fatal: unable to open repository" "with the stream's name and restic's last line in the log"
-t_is "$( restic_calls | grep -c 'backup --stdin --stdin-filename web01/root.zfs' )" "3" \
+t_like "$( cat "${WORLD_DIR}/stderr" )" "restic backup of web01/root failed \(rc 1\): Fatal: unable to open repository" "with the stream's name and restic's last line in the log"
+t_is "$( restic_calls | grep -c "backup ${MROOT}/web01/root " )" "3" \
     "a persistent failure is attempted BACKUP_STREAM_ATTEMPTS times and then stops, rather than retrying forever"
-t_like "$( cat "${WORLD_DIR}/stderr" )" "web01/root.zfs failed on every one of 3 attempts" \
+t_is "$( grep -c '^destroy pool0/seance-backup/web01__root$' "${WORLD_DIR}/zfs.log" )" "1" "and the clone is destroyed on the failure path too"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "web01/root failed on every one of 3 attempts" \
     "and the log says the retries were exhausted, so an operator cannot read the last line as a lone transient"
 t_is "$( tr '\n' ' ' < "${WORLD_DIR}/sleep.log" )" "60 120 " \
     "the wait DOUBLES between attempts -- the delays it actually asked for, not the ones it logged"
@@ -450,31 +509,59 @@ write_conf; world; WORLD_RESTIC=failonce; export WORLD_RESTIC
 run_backup --guest web01
 t_is "${RC}" "0" "a transient on the first upload no longer fails the run"
 t_like "${OUT}" "backup web01: ok" "and the guest ends ok"
-t_is "$( restic_calls | grep -c 'backup --stdin --stdin-filename web01/root.zfs' )" "2" \
-    "the stream was attempted twice: the transient, then the retry that carried it"
+t_is "$( restic_calls | grep -c "backup ${MROOT}/web01/root " )" "2" \
+    "the upload was attempted twice: the transient, then the retry that carried it"
+t_is "$( grep -c '^clone ' "${WORLD_DIR}/zfs.log" )" "1" "on ONE clone: a retry re-reads the clone, it does not re-clone"
 t_like "$( cat "${WORLD_DIR}/stderr" )" "attempt 1/3, retrying" \
     "with the attempt it retried named, so a retried night is distinguishable from a clean one"
 
-write_conf; world; WORLD_ZFS_SEND=fail; export WORLD_ZFS_SEND
-run_backup --guest web01
-t_is "${RC}" "1" "a zfs send that fails behind a restic that succeeded is still a failure"
-t_like "$( cat "${WORLD_DIR}/stderr" )" "zfs send pool0/web01@seance-alpha-.* failed \(rc 1\); what restic stored as web01/root.zfs is not a complete stream" "and says why that matters"
+write_conf; world; WORLD_DD=fail; export WORLD_DD
+run_backup --guest db01
+t_is "${RC}" "1" "a device read that fails behind a restic that succeeded is still a failure"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "reading pool0/db01/dsk1.vhd@seance-alpha-.* failed \(rc 1\); what restic stored as db01/dsk1.vhd.img is not the whole device" "and says why that matters"
+t_unlike "$( restic_calls )" "stdin-filename db01/dsk1.vhd.props" "and the properties of an image that did not arrive are not sent as if it had"
 
-write_conf; world; WORLD_ZFS_SEND="fail:pool0/db01@"; export WORLD_ZFS_SEND
+write_conf; world; WORLD_RESTIC="failpath:${CONF_DIR}/mnt/db01/root "; export WORLD_RESTIC
 run_backup --guest db01
 t_is "${RC}" "1" "one failed dataset of a guest's tree fails the guest"
 t_like "${OUT}" "backup db01: FAIL" "named"
-t_like "$( restic_calls )" "stdin-filename db01/dsk1.vhd.zfs" "but the other dataset was still sent"
+t_like "$( restic_calls )" "stdin-filename db01/dsk1.vhd.img" "but the other dataset was still sent"
 # The retry changes this count and the change is the point: only db01's ROOT
-# send is made to fail ("pool0/db01@" does not match the child's
-# "pool0/db01/dsk1.vhd@"), so the failing dataset is attempted three times and
+# upload is made to fail, so the failing dataset is attempted three times and
 # the healthy one once. Counted per dataset rather than as a total, so a wrong
 # distribution cannot satisfy the same sum.
-t_is "$( restic_calls | grep -c 'stdin-filename db01/root.zfs' )" "3" \
+t_is "$( restic_calls | grep -c "backup ${MROOT}/db01/root " )" "3" \
     "the failing dataset was attempted three times"
-t_is "$( restic_calls | grep -c 'stdin-filename db01/dsk1.vhd.zfs' )" "1" \
+t_is "$( restic_calls | grep -c 'stdin-filename db01/dsk1.vhd.img' )" "1" \
     "and the healthy one exactly once -- a retry of one dataset does not resend its siblings"
 t_like "$( cat "${SEANCE_BACKUP_METRICS}" )" 'seance_backup_last_rc[{]guest="db01"[}] 1' "and the metrics say which guest"
+
+# A CLONE THAT WILL NOT BE MADE is a failed dataset, named, and nothing is
+# read from the live dataset in its place.
+write_conf; world; WORLD_ZFS_CLONE="fail:pool0/db01/dsk1.vhd@"; export WORLD_ZFS_CLONE
+run_backup --guest db01
+t_is "${RC}" "1" "a clone that fails fails the guest"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "zfs clone of pool0/db01/dsk1.vhd@seance-alpha-[0-9T]*Z failed" "named"
+t_rc 1 "and dd was never run against anything" -- test -e "${WORLD_DIR}/dd.log"
+
+# PROPERTIES THAT CANNOT BE READ stop the dataset before any bytes go: an
+# image nobody can put back on a dataset is not a backup.
+write_conf; world; WORLD_ZFS_PROPS=fail; export WORLD_ZFS_PROPS
+run_backup --guest web01
+t_is "${RC}" "1" "unreadable properties fail the guest"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "the properties of pool0/web01@seance-alpha-.* could not be read; without them the bytes cannot be put back on a dataset" "and say why"
+t_unlike "$( cat "${WORLD_DIR}/zfs.log" )" "^clone" "and nothing was cloned for it"
+
+# A LEFTOVER CLONE from a killed run is swept first, out loud: it pins a
+# snapshot the ladder wants gone and would collide with tonight's clone.
+write_conf; world; WORLD_LEFTOVER="web01__root"; export WORLD_LEFTOVER
+run_backup --guest web01
+t_is "${RC}" "0" "a leftover clone does not fail tonight's run"
+t_like "$( cat "${WORLD_DIR}/stderr" )" "warning: backup: pool0/seance-backup/web01__root was left behind by an earlier run; destroying it" "it is named as a finding about the last run"
+t_like "$( head -n 4 "${WORLD_DIR}/zfs.log" )" "^destroy -r pool0/seance-backup/web01__root$" "and destroyed BEFORE anything is snapshotted or cloned"
+write_conf; world
+run_backup --guest web01
+t_unlike "$( cat "${WORLD_DIR}/stderr" )" "left behind" "and a clean clone root says nothing"
 
 write_conf; world; WORLD_ZFS_SNAP=exists; export WORLD_ZFS_SNAP
 run_backup --guest web01

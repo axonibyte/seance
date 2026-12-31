@@ -961,6 +961,20 @@ setup_ask_backup_label()
     fi
 }
 
+setup_ask_backup_mount_root()
+{
+    local _v
+    # setup-answer: backup_mount_root
+    _v=$( setup_dialog --title "Fleet defaults: backup" --inputbox \
+        "backup_mount_root: where a filesystem's read-only clone is mounted while restic reads it, the SAME path on every node so a guest stays one series when it moves. Default $( conf_default backup_mount_root )." \
+        0 0 "$( setup_get backup_mount_root "" )" ) || return $?
+    if [ -n "${_v}" ]; then
+        setup_set backup_mount_root "${_v}"
+    else
+        setup_unset backup_mount_root
+    fi
+}
+
 setup_ask_backup_node_paths()
 {
     local _v
@@ -1043,6 +1057,7 @@ setup_screen_fleet_backup()
     setup_ask_backup_node_ssh_opts      || return $?
     setup_ask_backup_restic             || return $?
     setup_ask_backup_label              || return $?
+    setup_ask_backup_mount_root         || return $?
     setup_ask_backup_node_paths         || return $?
     setup_ask_backup_keep_daily         || return $?
     setup_ask_backup_keep_weekly        || return $?

@@ -1025,18 +1025,37 @@ upload: an unanswered living peer is not evidence of anything, and a stale
 copy sent under the same name is exactly what a later `restic dump latest`
 would hand back as the current one. `guest_<g>_backup=no` leaves a guest out.
 
-**What is sent.** Per guest, one recursive snapshot in this node's own
-lineage (`@seance-<self>-<ts>`, so `repl`'s retention governs it), then one
-**plain full stream per dataset** of the guest's tree, `zfs send -c -p`
-into `restic backup --stdin`, named `<guest>/root.zfs` for the root and
-`<guest>/<child>.zfs` for each child (a `/` inside a child's path becomes
-`__`), with `backup_label` as restic's host and tags `guest=<g>`
-`node=<self>`; then the guest's registration directory. Never a replication
-package (`-R`): that carries every retained snapshot up to the named one,
-which for a guest that rewrites most of its disk every day is days of churn
-resent nightly. A guest is ok only when every one of its streams is; a
-failed stream marks it FAIL and the rest are still sent, so the log and the
-metrics say which piece is missing. A stream that fails is **attempted three
+**What is sent: the bytes, not the stream.** Per guest, one recursive
+snapshot in this node's own lineage (`@seance-<self>-<ts>`, so `repl`'s
+retention governs it); then each dataset of the guest's tree is **cloned
+read-only** from that snapshot (under `<pool-of-jails-data>/seance-backup`, a
+sibling of the guests and of `seance-sys`) and restic reads its content: a
+**volume's device**, byte for byte, as `<guest>/<tail>.img` on stdin; a
+**filesystem** mounted at `backup_mount_root/<guest>/<tail>`, as files; and
+beside each one `<tail>.props`, the dataset's own local properties (volsize,
+volblocksize, compression, mountpoint) so a restore can recreate the dataset
+before it fills it. The tail is `root` for the guest's root dataset and the
+path under it for a child (a `/` inside becomes `__`). `backup_label` is
+restic's host and tags `guest=<g>` `node=<self>` say which node sent each
+snapshot; then the guest's registration directory. The clone is destroyed as
+soon as its upload is in, and every run begins by destroying, out loud,
+anything a killed run left under `seance-backup`: a leftover clone pins the
+snapshot it was made from, which the ladder wants to prune.
+
+**Why not `zfs send`**, which is what versions through 0.7.1 did: every record
+of a send stream carries the sending snapshot's GUID, so two nightly streams of
+an unchanged disk differ every few hundred bytes, and restic — whose smallest
+chunk is 512 KiB — deduplicates nothing. Measured on the OKC fleet,
+2026-12-30: ten nights of send streams stored ten full copies, 1.6 TB for a
+226 GB set, 160 GB added a night against about 8 GB of real change; two
+nights of one 33 GB disk as raw bytes cost 24.5 GB then 7.5 GB more, as send
+streams 25.6 GB then 26.8 GB more. The keep ladder's steady state only exists
+with the bytes. An image and a file tree also restore on a node whose ZFS
+cannot receive the sending version's stream.
+
+A guest is ok only when every one of its datasets is; a
+failed dataset marks it FAIL and the rest are still sent, so the log and the
+metrics say which piece is missing. An upload that fails is **attempted three
 times** before that verdict, waiting 60s then 120s between tries (doubling from
 `BACKUP_STREAM_BACKOFF_SECS`, capped at `BACKUP_STREAM_BACKOFF_MAX`, for
 `BACKUP_STREAM_ATTEMPTS` attempts): the failure worth retrying is a connect-time
@@ -1045,14 +1064,15 @@ intact and the night's copy missing until the next run, which on a daily cadence
 is 24 hours without a new off-site copy of that guest. Each retry is logged as
 `attempt <n>/<total>, retrying in <n>s`, and an exhausted stream says it failed
 on every attempt, so a retried night is never mistaken for a clean one and a
-persistent outage is never mistaken for a transient. The whole attempt is
-retried, send and upload together, because the two are one pipeline and a
-retried upload needs a stream to feed it; the cost is that a deterministic
-failure is paid for three times before the verdict.
+persistent outage is never mistaken for a transient. The retry re-reads
+the same clone (it is not re-cloned); the cost is that a deterministic failure
+is paid for three times before the verdict. A device read that fails behind an
+upload that succeeded is still a failure: what restic stored is not the whole
+device.
 
 **Keeping one disk off the off-site copy.** A guest's `backup_exclude`
 (`guest_<g>_backup_exclude`) names dataset **tails**, relative to the guest's
-root dataset, that are not streamed off-site. Everything else about those datasets is unchanged: the recursive
+root dataset, that are not sent off-site. Everything else about those datasets is unchanged: the recursive
 snapshot still covers them, replication still carries them, and they still fail
 over with the guest -- only the off-site stream skips them. It is for a disk
 whose contents rebuild themselves, such as a cache or a staging area whose churn
@@ -1102,23 +1122,36 @@ run. One run per node at a time; a second says so and exits 1.
 a success older than a day is the whole monitoring story.
 
 **Restore**, a guest `web01` onto a node that has the platform and the same
-repository configured:
+repository configured. Each dataset is recreated from its `.props` and then
+filled: a volume from its image, a filesystem from its tree.
 
 ```sh
-restic snapshots --tag guest=web01                      # pick one; latest by default
-restic ls latest --tag guest=web01 /web01               # root.zfs, dsk1.vhd.zfs, ...
-restic dump latest /web01/root.zfs     | zfs receive -F <pool>/web01
-restic dump latest /web01/dsk1.vhd.zfs | zfs receive -F <pool>/web01/dsk1.vhd
+restic snapshots --tag guest=web01                   # pick one; latest by default
+restic dump latest /web01/root.props                 # the root's properties: mountpoint, compression, ...
+zfs create -o mountpoint=none <pool>/web01           # then `zfs set` each property the .props file lists
+restic restore latest --tag guest=web01 --path <backup_mount_root>/web01/root --target /tmp/r
+rsync -aHAX /tmp/r/<backup_mount_root>/web01/root/ /<mountpoint of pool/web01>/
+restic dump latest /web01/dsk1.vhd.props             # volsize, volblocksize, compression
+zfs create -V <volsize> -o volblocksize=<vbs> <pool>/web01/dsk1.vhd
+restic dump latest /web01/dsk1.vhd.img | dd of=/dev/zvol/<pool>/web01/dsk1.vhd bs=1m
 restic restore latest --tag guest=web01 --include '<registration dir>' --target /
 ```
 
-The root first, then each child under it, one `zfs receive -F` per stream
-(`-p` on the send means each comes back with its properties); a child whose
-name carries `__` was a path, so `a__b.zfs` receives into `<pool>/web01/a/b`.
-Then register it the way `promote` does from a replica, and start it. For a
-node: reinstall the base system, `restic restore latest --host <node> --target /`
-from the node repository, and the guests come back from the guest repository
-as above.
+The root first, then each child under it; a child whose tail carries `__` was
+a path, so `a__b` is `<pool>/web01/a/b`. Then register it the way `promote`
+does from a replica, and start it. For a node: reinstall the base system,
+`restic restore latest --host <node> --target /` from the node repository, and
+the guests come back from the guest repository as above.
+
+**Repositories written by 0.7.1 and earlier** hold `<guest>/<tail>.zfs` send
+streams in groups of their own. Those groups never gain a new snapshot, so the
+keep policy keeps whatever is left of them forever; once the first night of
+images and trees has landed and been checked, forget them deliberately:
+`restic forget --group-by host,paths,tags --keep-last 0 --path /web01/root.zfs
+--prune` per old stream, or `restic forget --keep-last 0 --prune` filtered with
+`--tag guest=<g> --path '*.zfs'`. A `.zfs` stream still restores with
+`restic dump latest /web01/root.zfs | zfs receive -F <pool>/web01` for as long
+as it is kept.
 
 ### seance release-node
 
@@ -1292,6 +1325,7 @@ the real one differs.
 | `backup_node_ssh_opts` | the guest options | | | its ssh options |
 | `backup_restic` | restic | | | the restic binary |
 | `backup_label` | seance | | | what restic records as the host of every guest stream, the same on every node, so one guest is one series however many nodes send it over time |
+| `backup_mount_root` | /var/run/seance/backup | | | where `backup` mounts the read-only clone of each filesystem dataset while restic reads it, as `<root>/<guest>/<tail>`. The same path on every node: restic groups by path, so a guest that moves nodes stays one series only if this does not move with it. Nothing lives here between runs |
 | `backup_node_paths` | /etc /usr/local/etc /boot/loader.conf /var/cron/tabs | | | the node's own paths for the node step. A path absent on a node is left out with a warning |
 | `backup_keep_daily` | 7 | 0–3650 | | what `--prune` keeps, per series |
 | `backup_keep_weekly` | 4 | 0–520 | | |

@@ -41,7 +41,7 @@
 # from this source text rather than from a re-export, so that the guard is
 # asserting against the definition and not against a copy of it. The order of
 # CONF_FLEET_KEYS is also conf_dump's order.
-CONF_FLEET_KEYS="cadence retention_recent retention_hourly staleness_max skew_tolerance debounce fence_timeout ssh_user ssh_port ssh_extra_opts standby_root notify_cmd witness carp_interface carp_pass auto standalone backup_repo backup_password_file backup_ssh_key backup_ssh_opts backup_node_repo backup_node_password_file backup_node_ssh_key backup_node_ssh_opts backup_restic backup_label backup_node_paths backup_keep_daily backup_keep_weekly backup_keep_monthly backup_keep_yearly"
+CONF_FLEET_KEYS="cadence retention_recent retention_hourly staleness_max skew_tolerance debounce fence_timeout ssh_user ssh_port ssh_extra_opts standby_root notify_cmd witness carp_interface carp_pass auto standalone backup_repo backup_password_file backup_ssh_key backup_ssh_opts backup_node_repo backup_node_password_file backup_node_ssh_key backup_node_ssh_opts backup_restic backup_label backup_mount_root backup_node_paths backup_keep_daily backup_keep_weekly backup_keep_monthly backup_keep_yearly"
 CONF_NODE_KEYS="nodename mgmt heir heir2 fence_driver fence_target standby_root vhid vhid_ip auto_promote carp_interface"
 CONF_GUEST_KEYS="cadence staleness_max heir heir2 backup backup_exclude"
 
@@ -69,6 +69,7 @@ auto=0
 standalone=no
 backup_restic=restic
 backup_label=seance
+backup_mount_root=/var/run/seance/backup
 backup_node_paths=/etc /usr/local/etc /boot/loader.conf /var/cron/tabs
 backup_keep_daily=7
 backup_keep_weekly=4

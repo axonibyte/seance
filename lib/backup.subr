@@ -29,13 +29,34 @@
 # pull its guests from the other; unset, the node step uses the guest
 # repository and a one-repository site keeps working.
 #
-# WHAT RESTIC SEES. One PLAIN full stream per dataset of the guest's tree,
-# `zfs send -c -p <dataset>@<snapshot>` into `restic backup --stdin`, named
-# <guest>/root.zfs and <guest>/<child>.zfs, with the backup label as restic's
-# host so that the same guest sent by two nodes over time is one series, and
-# tagged guest=<g> node=<self> so that WHICH node sent each snapshot is still
-# on record. Never a replication package (-R): it carries every retained
-# snapshot up to the named one, days of churn resent nightly. The snapshot is taken in this node's own
+# WHAT RESTIC SEES: THE BYTES, NOT THE STREAM. Each dataset of the guest's
+# tree is cloned read-only from the night's snapshot and restic reads the
+# CONTENT: a volume's device, byte for byte, as <guest>/<tail>.img on stdin; a
+# filesystem mounted at <backup_mount_root>/<guest>/<tail>, as files; and
+# beside each, <tail>.props, the dataset's own local properties (volsize,
+# volblocksize, compression, mountpoint) so that a restore can recreate the
+# dataset before it fills it. The backup label is restic's host so the same
+# guest sent by two nodes over time is one series, tags guest=<g> node=<self>
+# say which node sent each snapshot.
+#
+# WHY NOT `zfs send` (what this file did until v0.7.1, MEASURED 2026-12-30 on
+# the OKC fleet): every record of a send stream carries the sending snapshot's
+# GUID, so two nightly streams of an unchanged disk differ every few hundred
+# bytes and restic -- whose smallest chunk is 512 KiB -- deduplicates NOTHING.
+# Ten nights stored ten full copies: 1.6 TB for a 226 GB set, 160 GB added a
+# night against ~8 GB of real change. The same two nights of one 33 GB disk as
+# raw bytes: 24.5 GB then 7.5 GB more; as a send stream: 25.6 GB then 26.8 GB
+# more. The ladder's steady state of ~23 kept nights only exists with the
+# bytes. A send stream also could not be restored on a node without ZFS of a
+# compatible version; an image and a file tree can.
+#
+# THE CLONE IS THE SEAM. `zfs clone -o readonly=on` of the snapshot, under
+# <pool-of-jails-data>/seance-backup/<guest>__<tail> -- a sibling of the
+# guests and of seance-sys, so no pool name is written down (D-6) -- and
+# destroyed as soon as its stream is in. A clone holds its origin snapshot, so
+# a clone left behind by a killed run would also hold a snapshot the ladder
+# wants to prune: every run begins by destroying whatever is under
+# seance-backup and saying so. The snapshot itself is taken in this node's own
 # lineage grammar (@seance-<self>-<ts>) so that repl's retention governs it
 # like any other; nothing here destroys a snapshot. The repository password is
 # never read into a variable and never on an argument list: restic reads it
@@ -356,24 +377,117 @@ backup_snapshot()
     return 1
 }
 
-# backup_stream_name <guest> <root> <dataset>
+# backup_stream_tail <guest> <root> <dataset>
 #
-# The name a dataset's stream carries in the repository: <guest>/root.zfs for
-# the guest's root dataset, <guest>/<path under the root>.zfs for a child,
-# with any '/' inside that path written as '__' so the name stays one path
-# component deep and restic's own dump/restore address it by two.
-backup_stream_name()
+# The tail a dataset is known by in the repository: "root" for the guest's
+# root dataset, the path under the root for a child, with any '/' inside it
+# written as '__' so the tail stays one path component deep. Image, mount and
+# properties names are all built from it: <guest>/<tail>.img, <mount
+# root>/<guest>/<tail>, <guest>/<tail>.props.
+backup_stream_tail()
 {
     local _guest _root _ds _rel
 
     _guest=$1; _root=$2; _ds=$3
 
     if [ "${_ds}" = "${_root}" ]; then
-        printf '%s/root.zfs\n' "${_guest}"
+        printf 'root\n'
         return 0
     fi
     _rel=${_ds#"${_root}"/}
-    printf '%s/%s.zfs\n' "${_guest}" "$( printf '%s' "${_rel}" | sed -e 's,/,__,g' )"
+    printf '%s\n' "$( printf '%s' "${_rel}" | sed -e 's,/,__,g' )"
+}
+
+# backup_stream_name <guest> <root> <dataset>  -- <guest>/<tail>, the name
+# every stream of this dataset is addressed by (plus its suffix).
+backup_stream_name()
+{
+    printf '%s/%s\n' "${1:?}" "$( backup_stream_tail "$@" )"
+}
+
+# backup_clone_root  -- <pool-of-jails-data>/seance-backup, derived exactly as
+# repl_sys_dataset derives the configuration mirror's home (D-6).
+backup_clone_root()
+{
+    local _jd _parent
+
+    _jd=$( adapter_fact jaildatadir ) || return 1
+    [ -n "${_jd}" ] || return 1
+    _parent=$( zfs list -H -o name "${_jd}" 2>/dev/null ) || return 1
+    [ -n "${_parent}" ] || return 1
+    printf '%s/seance-backup\n' "${_parent}"
+}
+
+# backup_clone_sweep  -- destroy whatever a previous run left under the clone
+# root, naming it. A leftover clone pins a snapshot the ladder wants gone and
+# would make this run's clone of the same name fail; a leftover is a FINDING
+# about the last run, said out loud, not something cleaned in silence.
+backup_clone_sweep()
+{
+    local _croot _c
+
+    _croot=$( backup_clone_root ) || return 0
+    zfs_exists "${_croot}" || return 0
+    for _c in $( zfs list -H -o name -r "${_croot}" 2>/dev/null | grep -v "^${_croot}\$" ); do
+        seance_log warning "backup: ${_c} was left behind by an earlier run; destroying it"
+        zfs destroy -r "${_c}" 2>/dev/null ||
+            seance_log err "backup: ${_c} could not be destroyed; it pins its origin snapshot until someone does"
+    done
+}
+
+# backup_clone_make <dataset> <short> <clone> <mountpoint-or-empty>
+#
+# A read-only clone of <dataset>@<short>. A filesystem mounts at the given
+# point; a volume gets volmode=dev so its device appears without GEOM tasting
+# it for partitions. Ensures the clone root exists first (unmounted, never
+# mountable). rc 0 ok, 1 failed.
+backup_clone_make()
+{
+    local _ds _short _clone _mnt _croot
+
+    _ds=$1; _short=$2; _clone=$3; _mnt=$4
+
+    _croot=${_clone%/*}
+    if ! zfs_exists "${_croot}"; then
+        zfs create -o mountpoint=none -o canmount=off "${_croot}" 2>/dev/null || return 1
+    fi
+    if [ -n "${_mnt}" ]; then
+        mkdir -p "${_mnt}" 2>/dev/null || return 1
+        zfs clone -o readonly=on -o "mountpoint=${_mnt}" "${_ds}@${_short}" "${_clone}" 2>/dev/null
+    else
+        zfs clone -o readonly=on -o volmode=dev "${_ds}@${_short}" "${_clone}" 2>/dev/null
+    fi
+}
+
+# backup_volume_read <clone>  -- the clone's bytes on stdout. dd(1), block
+# sized, because restic reads stdin as one file and a volume IS one file; the
+# device node can lag the clone by a moment on a busy devfs, so wait for it
+# rather than fail on the first look. rc is dd's. BACKUP_ZVOL_DIR is a seam
+# for the test suite, which has no /dev/zvol to clone into.
+BACKUP_DEVICE_WAIT_SECS=${BACKUP_DEVICE_WAIT_SECS:-10}
+backup_volume_read()
+{
+    local _dev _i
+
+    _dev="${BACKUP_ZVOL_DIR:-/dev/zvol}/${1:?}"
+    _i=0
+    while [ ! -e "${_dev}" ] && [ "${_i}" -lt "${BACKUP_DEVICE_WAIT_SECS}" ]; do
+        sleep 1; _i=$(( _i + 1 ))
+    done
+    [ -e "${_dev}" ] || { seance_log err "backup: ${_dev} never appeared"; return 1; }
+    dd if="${_dev}" bs=1m 2>/dev/null
+}
+
+# backup_props <dataset> <short> <file>
+#
+# The dataset's own properties -- local and received, never inherited or
+# default -- as "<property>\t<value>" lines, read from the SNAPSHOT so they are
+# the values the bytes were taken under. These are what a restore needs before
+# it can recreate the dataset: volsize and volblocksize for a volume,
+# mountpoint and compression for either. rc 0 ok, 1 unreadable.
+backup_props()
+{
+    zfs get -Hp -o property,value -s local,received all "${1:?}@${2:?}" > "${3:?}" 2>/dev/null
 }
 
 # backup_dataset_excluded <guest> <root> <dataset>
@@ -435,49 +549,103 @@ backup_exclude_audit()
     done
 }
 
-# backup_stream <guest> <dataset> <short> <name> <label> <self>
+# backup_stream <guest> <root> <dataset> <short> <label> <self>
 #
-# One dataset's snapshot as a PLAIN full stream into restic. Plain -- not a
-# replication package (-R): that would carry every retained snapshot of the
-# dataset up to the named one, which for a guest that rewrites most of its
-# disk every day is days of churn sent again each night. -p keeps the
-# properties so a receive comes back as the dataset was; -c sends compressed
-# blocks as stored. rc 0 ok, 1 failed.
+# One dataset's snapshot, as BYTES, into restic (see the header). The clone is
+# made once; what restic reads depends on the dataset's type:
+#   volume      dd of the clone's device on stdin, named <guest>/<tail>.img,
+#               then <guest>/<tail>.props on stdin as its own small snapshot;
+#   filesystem  the clone mounted at <mount root>/<guest>/<tail>, backed up as
+#               a path together with <mount root>/<guest>/<tail>.props, so one
+#               restic snapshot carries the tree and the properties.
+# The clone is destroyed on every exit path. Each upload is attempted up to
+# BACKUP_STREAM_ATTEMPTS times with backoff (the transient is the sftp
+# session, not the data); a dd that fails behind a restic that succeeded is
+# still a failure, since what restic stored is not the whole device.
+# rc 0 ok, 1 failed.
 backup_stream()
 {
-    local _guest _ds _short _name _label _self _tmp _rcf _rc _attempt _why _wait
+    local _guest _root _ds _short _label _self _tmp _rcf _rc _attempt _why _wait
+    local _tail _name _croot _clone _mnt _mroot _props _kind _rcx
 
-    _guest=$1; _ds=$2; _short=$3; _name=$4; _label=$5; _self=$6
+    _guest=$1; _root=$2; _ds=$3; _short=$4; _label=$5; _self=$6
 
     _tmp=$( seance_tmpdir ) || return 1
-    _rcf="${_tmp}/send.rc"
+    _rcf="${_tmp}/read.rc"
+    _tail=$( backup_stream_tail "${_guest}" "${_root}" "${_ds}" )
+    _name="${_guest}/${_tail}"
+    _croot=$( backup_clone_root ) || {
+        seance_log err "backup ${_guest}: the clone root cannot be derived (jaildatadir unknown)"
+        return 1
+    }
+    _clone="${_croot}/${_guest}__${_tail}"
+    _mroot=$( conf_effective backup_mount_root )
+    _mnt="${_mroot}/${_guest}/${_tail}"
+    _props="${_mroot}/${_guest}/${_tail}.props"
 
+    if zfs_is_volume "${_ds}"; then _kind=volume; else _kind=filesystem; fi
+
+    mkdir -p "${_mroot}/${_guest}" 2>/dev/null || {
+        seance_log err "backup ${_guest}: ${_mroot}/${_guest} cannot be made"
+        return 1
+    }
+    if ! backup_props "${_ds}" "${_short}" "${_props}"; then
+        seance_log err "backup ${_guest}: the properties of ${_ds}@${_short} could not be read; without them the bytes cannot be put back on a dataset"
+        return 1
+    fi
+
+    if [ "${_kind}" = volume ]; then
+        backup_clone_make "${_ds}" "${_short}" "${_clone}" "" || {
+            seance_log err "backup ${_guest}: zfs clone of ${_ds}@${_short} failed"
+            return 1
+        }
+    else
+        backup_clone_make "${_ds}" "${_short}" "${_clone}" "${_mnt}" || {
+            seance_log err "backup ${_guest}: zfs clone of ${_ds}@${_short} at ${_mnt} failed"
+            return 1
+        }
+    fi
+
+    _rcx=0
     _attempt=1
     _wait=${BACKUP_STREAM_BACKOFF_SECS}
     while :; do
-        # Truncated per attempt so a retry cannot read the previous one's
-        # status. seance_rc_read answers 125 for an absent or unparsable
-        # value, so a pipeline whose left side never ran reads as a failure
-        # and is retried rather than passing on a stale 0.
-        : > "${_rcf}"
-        seance_rc_capture "${_rcf}" zfs send -c -p "${_ds}@${_short}" |
-            backup_restic backup --stdin --stdin-filename "${_name}" \
+        _why=""
+        if [ "${_kind}" = volume ]; then
+            # Truncated per attempt so a retry cannot read the previous one's
+            # status. seance_rc_read answers 125 for an absent or unparsable
+            # value, so a pipeline whose left side never ran reads as a
+            # failure and is retried rather than passing on a stale 0.
+            : > "${_rcf}"
+            seance_rc_capture "${_rcf}" backup_volume_read "${_clone}" |
+                backup_restic backup --stdin --stdin-filename "${_name}.img" \
+                    --host "${_label}" --tag "guest=${_guest}" --tag "node=${_self}" \
+                    > "${_tmp}/restic.out" 2>&1
+            _rc=$?
+            if [ "${_rc}" -ne 0 ]; then
+                _why="restic backup of ${_name}.img failed (rc ${_rc}): $( tail -n 1 "${_tmp}/restic.out" )"
+            else
+                _rc=$( seance_rc_read "${_rcf}" )
+                if [ "${_rc}" -ne 0 ]; then
+                    _why="reading ${_ds}@${_short} failed (rc ${_rc}); what restic stored as ${_name}.img is not the whole device"
+                else
+                    backup_restic backup --stdin --stdin-filename "${_name}.props" \
+                        --host "${_label}" --tag "guest=${_guest}" --tag "node=${_self}" \
+                        < "${_props}" > "${_tmp}/restic.out" 2>&1 ||
+                        _why="restic backup of ${_name}.props failed: $( tail -n 1 "${_tmp}/restic.out" )"
+                fi
+            fi
+        else
+            backup_restic backup "${_mnt}" "${_props}" \
                 --host "${_label}" --tag "guest=${_guest}" --tag "node=${_self}" \
                 > "${_tmp}/restic.out" 2>&1
-        _rc=$?
-        _why=""
-        if [ "${_rc}" -ne 0 ]; then
-            _why="restic backup of ${_name} failed (rc ${_rc}): $( tail -n 1 "${_tmp}/restic.out" )"
-        else
-            _rc=$( seance_rc_read "${_rcf}" )
-            if [ "${_rc}" -ne 0 ]; then
-                _why="zfs send ${_ds}@${_short} failed (rc ${_rc}); what restic stored as ${_name} is not a complete stream"
-            fi
+            _rc=$?
+            [ "${_rc}" -ne 0 ] &&
+                _why="restic backup of ${_name} failed (rc ${_rc}): $( tail -n 1 "${_tmp}/restic.out" )"
         fi
         if [ -z "${_why}" ]; then
-            return 0
+            break
         fi
-
         # LAST ATTEMPT KEEPS THE ORIGINAL WORDING. The verdict line an operator
         # greps for is unchanged by the retry; the attempt count is said on its
         # own line so a retry never dilutes the reason it failed.
@@ -487,7 +655,8 @@ backup_stream()
                 seance_log err "backup ${_guest}: ${_name} failed on every one of" \
                     "${BACKUP_STREAM_ATTEMPTS} attempts"
             fi
-            return 1
+            _rcx=1
+            break
         fi
         seance_log warning "backup ${_guest}: ${_why}" \
             "-- attempt ${_attempt}/${BACKUP_STREAM_ATTEMPTS}," \
@@ -498,6 +667,15 @@ backup_stream()
             _wait=${BACKUP_STREAM_BACKOFF_MAX}
         _attempt=$(( _attempt + 1 ))
     done
+
+    # The clone goes whatever happened above. A clone that will not go is
+    # said, not swallowed: it pins the snapshot and the next run's sweep will
+    # meet it.
+    zfs destroy "${_clone}" 2>/dev/null ||
+        seance_log err "backup ${_guest}: ${_clone} could not be destroyed; it pins ${_ds}@${_short} until someone does"
+    rm -f "${_props}" 2>/dev/null
+    rmdir "${_mnt}" 2>/dev/null
+    return "${_rcx}"
 }
 
 # backup_guest <guest> <dry 0|1> <self> <ts>
@@ -543,8 +721,10 @@ backup_guest()
                 continue
             fi
             _name=$( backup_stream_name "${_guest}" "${_root}" "${_ds}" )
-            printf '  would snapshot %s and stream it as %s (host %s, tags guest=%s node=%s)\n' \
-                "${_ds}" "${_name}" "${_label}" "${_guest}" "${_self}"
+            # The type is not asked here: a dry run runs no zfs at all, and
+            # says so by the shape of its promise rather than by looking.
+            printf '  would snapshot %s, clone it read-only and send it as %s (bytes or files, by type) with %s.props (host %s, tags guest=%s node=%s)\n' \
+                "${_ds}" "${_name}" "${_name}" "${_label}" "${_guest}" "${_self}"
         done < "${_tmp}/datasets"
         printf '  would back up the registration at %s\n' "${_sysdir}"
         return 0
@@ -562,8 +742,7 @@ backup_guest()
             seance_log info "backup ${_guest}: ${_ds} not sent off-site (backup_exclude)"
             continue
         fi
-        _name=$( backup_stream_name "${_guest}" "${_root}" "${_ds}" )
-        backup_stream "${_guest}" "${_ds}" "${_short}" "${_name}" "${_label}" "${_self}" || _failed=1
+        backup_stream "${_guest}" "${_root}" "${_ds}" "${_short}" "${_label}" "${_self}" || _failed=1
     done < "${_tmp}/datasets"
 
     if [ -d "${_sysdir}" ]; then
@@ -597,7 +776,7 @@ backup_package_list()
 # repository is configured). rc 0 ok, 1 failed.
 backup_node()
 {
-    local _dry _self _tmp _paths _p _present _g _sysdir _out
+    local _dry _self _tmp _paths _p _present _g _sysdir _out _pkgs
 
     _dry=$1
     _self=$2
@@ -624,8 +803,13 @@ backup_node()
         [ -d "${_sysdir}" ] && _present="${_present} ${_sysdir}"
     done < "${_tmp}/guests"
 
-    if backup_package_list "${_tmp}/packages.txt"; then
-        _present="${_present} ${_tmp}/packages.txt"
+    # AT A STABLE PATH, never under the run's temporary directory: restic
+    # groups snapshots by their path set, and a path that changes every run
+    # (/tmp/seance.XXXXXX/packages.txt, until v0.7.1) made each night's node
+    # snapshot its own group of one, which the keep policy then kept forever.
+    _pkgs="$( seance_state_dir )/packages.txt"
+    if mkdir -p "${_pkgs%/*}" 2>/dev/null && backup_package_list "${_pkgs}"; then
+        _present="${_present} ${_pkgs}"
     else
         seance_log warning "backup node: the package list could not be read and is left out"
     fi
@@ -800,6 +984,9 @@ backup_run()
     _ok=0; _failed=0; _skipped=0
 
     if [ "${_node_only}" -eq 0 ]; then
+        # Whatever a killed run left under the clone root goes first (header):
+        # a leftover pins a snapshot and collides with tonight's clone name.
+        [ "${_dry}" -eq 1 ] || backup_clone_sweep
         backup_select "${_filter}" "${_dry}" > "${_tmp}/select" || return 2
         while IFS="${BACKUP_TAB}" read -r _g _disp _reason || [ -n "${_g}" ]; do
             [ -n "${_g}" ] || continue
